@@ -32,41 +32,66 @@ import twitter_digest
 DEPRECATIONS_URL = "https://ai.google.dev/gemini-api/docs/deprecations.md.txt"
 WARN_DAYS = 60  # monthly polling must leave time to act after a new announcement
 _MODEL_CELL_RE = re.compile(r"^`([^`]+)`$")
+_REPL_CELL_RE = re.compile(r"^`([^`]+)`")  # may be followed by a (note)
+_ROUTED_RE = re.compile(r"no longer available.*\bautomatically routes\b", re.I)
 
 
 def fetch_deprecations():
-    """Return {model_name: (shutdown_date|None, replacement|None)} parsed from
-    Google's deprecations table. A row with no announced shutdown date (the
-    common case for a healthy model) maps to (None, None) -- callers treat
-    that as "nothing to warn about", matching Google's own convention."""
+    """Return {model_name: (shutdown_date|None, replacement|None, routed)}
+    parsed from Google's deprecations table (see parse_deprecations). A row
+    with no announced shutdown date (the common case for a healthy model) maps
+    to (None, None, False) -- nothing to warn about."""
     req = urllib.request.Request(DEPRECATIONS_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         text = resp.read().decode("utf-8")
     return parse_deprecations(text)
 
 
+def _table_rows(text):
+    """Cell lists of every table row: legacy pipe tables and the current
+    `{% table %}` blocks (one `* cell` bullet per cell, rows split by `---`,
+    unbulleted lines continue the previous cell)."""
+    rows, cur, in_table = [], None, False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("|") and line.endswith("|"):
+            rows.append([c.strip() for c in line[1:-1].split("|")])
+        elif line == "{% table %}":
+            in_table, cur = True, []
+        elif in_table and (line == "---" or line == "{% /table %}"):
+            if cur:
+                rows.append(cur)
+            cur = []
+            in_table = line == "---"
+        elif in_table and (line == "*" or line.startswith("* ")):
+            cur.append(line[1:].strip())
+        elif in_table and line and cur:
+            cur[-1] = f"{cur[-1]} {line}"
+    return rows
+
+
 def parse_deprecations(text):
-    """Reject document drift instead of reporting an unparsed table as healthy."""
+    """Reject document drift instead of reporting an unparsed table as healthy.
+    Returns {model: (shutdown_date|None, replacement|None, routed)}; routed =
+    Google says the model is no longer available and requests are already
+    served by the replacement."""
 
     out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not (line.startswith("|") and line.endswith("|")):
-            continue
-        cells = [c.strip() for c in line[1:-1].split("|")]
+    for cells in _table_rows(text):
         if len(cells) != 4:
             continue
         model_m = _MODEL_CELL_RE.match(cells[0])
         if not model_m:
             continue  # header/separator/"Preview models" rows have no backtick-wrapped name
         shutdown_date = None
-        if "no shutdown" not in cells[2].lower():
+        if "no shutdown" not in cells[2].lower() and cells[2].upper() != "N/A":
             try:
                 shutdown_date = datetime.strptime(cells[2], "%B %d, %Y").date()
             except ValueError:
                 raise ValueError(f"Unrecognized shutdown date for {model_m.group(1)}: {cells[2]}") from None
-        repl_m = _MODEL_CELL_RE.match(cells[3])
-        out[model_m.group(1)] = (shutdown_date, repl_m.group(1) if repl_m else None)
+        repl_m = _REPL_CELL_RE.match(cells[3])
+        routed = bool(_ROUTED_RE.search(cells[3]))   # present tense only: "will ... route" is a future date
+        out[model_m.group(1)] = (shutdown_date, repl_m.group(1) if repl_m else None, routed)
     if not out:
         raise ValueError("No model rows found in deprecations document")
     return out
@@ -98,7 +123,10 @@ def main():
 
     warnings = []
     for model in in_use:
-        shutdown_date, replacement = deprecations.get(model, (None, None))
+        shutdown_date, replacement, routed = deprecations.get(model, (None, None, False))
+        if routed:
+            warnings.append((model, None, None, replacement))
+            continue
         if shutdown_date is None:
             continue
         days_left = (shutdown_date - today).days
@@ -112,6 +140,10 @@ def main():
 
     lines = ["Gemini model deprecation warning:"]
     for model, shutdown_date, days_left, replacement in warnings:
+        if shutdown_date is None:
+            lines.append(f"- {model} is no longer available; Google already serves its "
+                         f"requests with {replacement or 'another model'} (pin it explicitly or choose)")
+            continue
         status = f"OVERDUE by {-days_left}d" if days_left < 0 else f"{days_left}d left"
         repl_note = f" -> migrate to {replacement}" if replacement else " (no replacement listed yet)"
         lines.append(f"- {model} shuts down {shutdown_date.isoformat()} ({status}){repl_note}")
