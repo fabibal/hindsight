@@ -66,6 +66,7 @@ Rules:
 - Images (Binance cards/charts) may use European number format: '1.658,85' = 1658.85 and '86.519,9' = 86519.9 (dot = thousands, comma = decimal); '0,1986488' = 0.1986488. Convert to a plain number and sanity-check it against the asset's price scale.
 - Only numbers that are written in the text or printed as labels in an image. Never estimate a level from an unlabeled gridline, heatmap band or line position, never compute or infer a number.
 - Include position cards (entry prices, not PnL percentages or mark prices), 'Key Levels' panels, last-price tags, cohort average entries.
+- A screenshot of a chat or feed (Telegram, Discord, X replies) shows other people's messages. A position card or level there is Joao's own ONLY when it sits in a message sent by Joao himself; a card or level shared by anyone else (a community member, another trader, a whale tracker) is not his position: skip it entirely, also as a BTC level.
 - Do not output percentages of positioning, dollar amounts of OI/liquidation volume, dates, holdings, ratios or time spans as levels. Axis tick labels are not levels.
 - Do not add levels the post does not support. If there are none, return an empty list."""
 
