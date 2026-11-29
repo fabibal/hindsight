@@ -1682,12 +1682,21 @@ def _lv_merge_segments(drawn):
     return segs
 
 
+# Joao's own positions are crypto except these stocks/ETFs (the level ledger has
+# no asset type). NVDA-USD does not exist on Yahoo; SOXL-USD is a crypto proxy token.
+_JOAO_STOCKS = {"NVDA", "SOXL"}
+
+
+def _lv_symbol(asset):
+    return _yf_symbol(asset, "stock" if str(asset).upper() in _JOAO_STOCKS else "crypto")
+
+
 def _lv_pnl(asset, direction, entry):
     """(current price, unrealised % on the position, unlevered) or None. A price
     outside 0.1x-10x of the entry is a wrong/stale Yahoo symbol, not a result."""
     if direction not in ("short", "long") or not entry:
         return None
-    price = get_price(_yf_symbol(asset, "crypto"))
+    price = get_price(_lv_symbol(asset))
     if not price or not 0.1 <= price / entry <= 10:
         return None
     pct = (entry - price) / entry * 100 if direction == "short" else (price - entry) / entry * 100
@@ -2861,7 +2870,7 @@ def _warm_all():
     except Exception:
         kndr_syms = set()
     try:
-        own_syms = {_yf_symbol(r["asset"], "crypto") for r in load_joao_levels()
+        own_syms = {_lv_symbol(r["asset"]) for r in load_joao_levels()
                     if r.get("kind") == "own_entry"}
         warm_prices(kndr_syms | {"BTC-USD"} | own_syms, max_age=WARM_MAX_AGE)
     except Exception:
