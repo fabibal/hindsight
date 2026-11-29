@@ -563,7 +563,7 @@ def _cmd_replay(args):
         ok = fail = staticmethod(lambda: None)
 
     def work(r):
-        out = extract_events(client, r["text"], (r["created_at"] or "")[:10], model="gemini-3.7-flash",
+        out = extract_events(client, r["text"], (r["created_at"] or "")[:10], model="gemini-3.8-flash",
                              thinking=monitor.GEMINI_THINKING, tally=Tally, types=types, errors=errors)
         return r["tweet_id"], out
 

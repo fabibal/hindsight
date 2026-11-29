@@ -140,8 +140,11 @@ WATCH_URL = "https://www.youtube.com/watch?v={vid}"
 # PENDING for 24-96h+ -- unacceptable for a daily-cron freshness expectation.
 # Context caching not applicable to the video path (each call's video content
 # is unique per video, nothing repeats to cache).
-MODEL = "gemini-3.7-flash"
-INPUT_PER_1M = 0.75                  # $ / 1M input tokens (gemini-3.7-flash,
+# 2026-11-29: -> gemini-3.8-flash. Google retired 3.7-flash in AI Studio and already
+# routed every 3.7 call to 3.8 (response model_version), so this only makes it explicit.
+# Same price until 2026-12-31; 1.50 / 7.50 per 1M from 2027-01-01.
+MODEL = "gemini-3.8-flash"
+INPUT_PER_1M = 0.75                  # $ / 1M input tokens (gemini-3.8-flash,
                                      # introductory pricing through 2026-12-31)
 OUTPUT_PER_1M = 3.75                 # $ / 1M output tokens, incl. thinking tokens
 
@@ -475,7 +478,7 @@ def _same_upload_pair(a, b):
 # Gemini has occasionally mangled accented Hungarian characters in long
 # free-text fields on past models (see monitor._looks_mangled); a retry of
 # the identical call usually comes back clean. Kept as a safety net for
-# gemini-3.7-flash too, though not yet specifically confirmed necessary there.
+# gemini-3.8-flash too, though not yet specifically confirmed necessary there.
 _MANGLED_MAX_ATTEMPTS = 3
 
 

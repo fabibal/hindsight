@@ -72,7 +72,10 @@ EXTRACT_OUTPUT_PER_1M = 0.40         # $ / 1M output tokens
 # summaries carried MORE concrete figures than 3.5-flash's. twitter_digest.MODEL
 # moved in the same commit — the two share the price constants below, so they
 # have to stay on the same model or the cost logs go wrong.
-VISION_MODEL = "gemini-3.7-flash"
+# 2026-11-29: -> gemini-3.8-flash. Google retired 3.7-flash in AI Studio and already
+# routed every 3.7 call to 3.8 (response model_version), so this only makes it explicit.
+# Same price until 2026-12-31; 1.50 / 7.50 per 1M from 2027-01-01.
+VISION_MODEL = "gemini-3.8-flash"
 
 
 GEMINI_THINKING = genai_types.ThinkingConfig(thinking_budget=0)     # off
@@ -85,7 +88,7 @@ GEMINI_THINKING = genai_types.ThinkingConfig(thinking_budget=0)     # off
 GEMINI_DEEP_THINKING = genai_types.ThinkingConfig(thinking_budget=-1)   # dynamic
 
 
-GEMINI_INPUT_PER_1M = 0.75           # $ / 1M input tokens (gemini-3.7-flash)
+GEMINI_INPUT_PER_1M = 0.75           # $ / 1M input tokens (gemini-3.8-flash)
 
 
 GEMINI_OUTPUT_PER_1M = 3.75          # $ / 1M output tokens, incl. thinking tokens

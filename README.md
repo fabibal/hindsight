@@ -127,7 +127,7 @@ served by the dashboard.
 | Area | Tools |
 |------|-------|
 | Language | **Python 3.12** |
-| LLM | **Google Gemini** — `gemini-2.5-flash-lite` for text extraction and cheap triage, `gemini-3.7-flash` for vision, long-form analysis and native video, via the real-time Gemini API (schema-constrained JSON) |
+| LLM | **Google Gemini** — `gemini-2.5-flash-lite` for text extraction and cheap triage, `gemini-3.8-flash` for vision, long-form analysis and native video, via the real-time Gemini API (schema-constrained JSON) |
 | Dashboard | **Dash / Plotly** (dark, GitHub-style theme) |
 | Market data | **yfinance** (prices), RSS (YouTube detection) |
 | Data sources | Third-party X/Twitter APIs; YouTube videos read natively by Gemini; MakeItCount chapter metadata and selected real frames fetched with yt-dlp / FFmpeg |

@@ -160,7 +160,10 @@ GETXAPI_SEARCH_PATH = "/twitter/tweet/advanced_search"
 # feed's analysis_system is 400-450 tokens, far under every documented
 # minimum (Gemini's implicit/explicit caching needs >=2048 tokens on 2.5
 # Flash, >=4096 on 3.5 Flash). Revisit only if either changes materially.
-MODEL = "gemini-3.7-flash"
+# 2026-11-29: -> gemini-3.8-flash. Google retired 3.7-flash in AI Studio and already
+# routed every 3.7 call to 3.8 (response model_version), so this only makes it explicit.
+# Same price until 2026-12-31; 1.50 / 7.50 per 1M from 2027-01-01.
+MODEL = "gemini-3.8-flash"
 
 # --- LLM analysis ---------------------------------------------------------
 # The system prompt is shared across feeds EXCEPT for a 1-2 sentence persona
