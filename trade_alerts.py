@@ -45,6 +45,10 @@ STATE_VERSION = 1
 SHADOW_CAP = 300
 MAX_SEND_ATTEMPTS = 10          # one attempt per daily run -> ~10 days before "failed"
 EXTRACT_ATTEMPTS = 2
+# Thought tokens count against this cap. One 2026-12-04 call reported ~1.6k of them
+# despite thinking_budget=0 (never reproduced); why that day's reply was invalid is
+# unproven. Raised from 3000 as cheap insurance.
+EXTRACT_MAX_OUTPUT_TOKENS = 8000
 IMAGE_CAP = 4
 
 # --- extraction ------------------------------------------------------------
@@ -67,7 +71,7 @@ EVENT_SYSTEM = (
     "CARD (shows the asset e.g. 'TAKEUSDT Perpetual', Short or Long, 'Entry Price', "
     "PnL %) attached to HIS post is HIS position: return one event per card with "
     "source 'image', stance 'own_current', action 'existing' (use 'open' / 'add' / "
-    "'reduce' / 'close' only if the post TEXT says he just did that), asset from the "
+    "'reduce' / 'close' only if the post TEXT says he is doing or just did that), asset from the "
     "card title ('TAKEUSDT' -> TAKE, 'BTCUSDC' -> BTC), direction from the card, "
     "stated_prices = ['entry <exact entry price printed on the card>'], evidence = "
     "'image N: <card title and side as printed>' (N = 1-based image number). Images "
@@ -102,6 +106,15 @@ EVENT_SYSTEM = (
     "string if none.\n"
     "- stated_prices: any entry, stop or target price he states for this event, as "
     "short strings; empty list if none. Never invent one.\n"
+    "ANNOUNCEMENTS: a statement that he is closing, is starting to close, or has "
+    "just closed his short or long positions ('starting today I'll begin closing my "
+    "short positions', 'I am closing my shorts now') is a CURRENT change, not a plan "
+    "and not a past result: action 'close', stance 'own_current', source 'text', "
+    "verbatim evidence, asset empty string if that statement names no ticker. If the "
+    "same post carries position cards, return one 'close' event per card (source "
+    "'image', as above) and no extra asset-less event; the cards take the text's "
+    "action, not 'existing'. A recap of a finished earlier trade ('from $118K to "
+    "$86K') stays 'own_past_result'.\n"
     "Spot accumulation plans ('accumulate on every dip') are direction 'long', "
     "action 'open', stance 'own_plan'. If one statement names several assets, "
     "return one event per asset with the same evidence.\n"
@@ -191,7 +204,7 @@ def extract_events(client, text, date, *, model, thinking, tally, types, errors,
                     response_mime_type="application/json",
                     response_json_schema=EVENT_SCHEMA,
                     thinking_config=thinking,
-                    max_output_tokens=3000))
+                    max_output_tokens=EXTRACT_MAX_OUTPUT_TOKENS))
         except errors.APIError as exc:
             print(f"  [trade events error] {type(exc).__name__}: {exc}", file=sys.stderr)
             tally.fail()
@@ -200,6 +213,9 @@ def extract_events(client, text, date, *, model, thinking, tally, types, errors,
         in_tok, out_tok = in_tok + i, out_tok + o
         parsed = parse_response(resp, EVENT_SCHEMA, monitor._unescape_strings)
         if parsed is None:
+            if attempt < EXTRACT_ATTEMPTS:      # truncated/invalid reply: one more try
+                print("  [retry] trade events: invalid structured output", file=sys.stderr)
+                continue
             tally.fail()
             return None
         good, bad = [], []

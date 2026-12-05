@@ -14,6 +14,9 @@ Inside the existing daily `twitter_digest.py` run (no extra X fetch):
    next day), exactly like a failed text analysis. Every event carries a verbatim
    quote; events whose quote is not literally in the post are dropped
    (`trade_events_rejected`).
+   An invalid/truncated reply gets the second attempt too (`EXTRACT_ATTEMPTS`), and
+   `EXTRACT_MAX_OUTPUT_TOKENS` is 8000 (thought tokens count against it). An announcement like "starting today I'll begin closing my short
+   positions" is a text `close` (asset may be empty); cards in that post take it.
 2. `trade_alerts.decide()` applies fixed rules against a small position book:
    - own new entry / add / reduce / close -> alert
    - own "existing" position -> alert only the first time per asset+direction;

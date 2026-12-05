@@ -202,8 +202,16 @@ def test_extract_api_error_and_bad_json_mean_unclassified():
     tally = Tally()
     err = genai_errors.APIError(500, {"error": {"message": "x"}})
     assert extract(FakeClient(err), "t", tally) is None
-    assert extract(FakeClient({"nope": 1}), "t", tally) is None
+    assert extract(FakeClient({"nope": 1}, {"nope": 1}), "t", tally) is None
     assert tally.fails == 2
+
+
+def test_extract_invalid_output_gets_a_second_attempt():
+    text = "I decided to enter SHORT positions"
+    tally = Tally()
+    client = FakeClient({"nope": 1}, {"events": [ev(evidence="decided to enter SHORT")]})
+    events, rejected, *_ = extract(client, text, tally)
+    assert client.calls == 2 and len(events) == 1 and (tally.oks, tally.fails) == (1, 0)
 
 
 def test_extract_empty_events_is_a_valid_classification():
