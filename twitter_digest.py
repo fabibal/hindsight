@@ -19,10 +19,10 @@ The summaries file is ALSO the dedup ledger: a tweet_id already present is
 skipped, so reruns / the daily cron are idempotent (no reprocessing, no double
 LLM spend).
 
-A feed is either a USER timeline (one account's posts) or a TOPIC SEARCH (every
-account's posts matching a GetXAPI advanced-search query). Most feeds emit one
-record per post; a FORECAST-LEDGER feed (kendrick_sc) instead emits one record
-per forecast (see the "forecast-ledger mode" block + run_forecast_feed()).
+A feed is a USER timeline (one account's posts) or a TOPIC SEARCH (every
+account's posts matching a GetXAPI advanced-search query). Every registered feed
+is a user timeline since kendrick_sc (the only search feed) was removed 2026-12-06;
+the search plumbing (Feed.query, fetch_search) is dormant.
 
 Feeds (see FEEDS):
   - ki_young_ju (Ki Young Ju, CryptoQuant founder; BTC on-chain / macro) ->
@@ -59,13 +59,6 @@ Feeds (see FEEDS):
       gate (_has_market_signal) that only lets a post through if its text
       carries a concrete number AND a crypto keyword -- everything else
       never reaches Gemini at all.
-  - kendrick_sc (TOPIC SEARCH + FORECAST LEDGER): Standard Chartered / Geoff
-      Kendrick crypto price calls, deduplicated into one row per forecast ->
-      data/kendrick_forecasts.json ({seen_ids, forecasts}). No single account is
-      dedicated to his calls and each call is echoed by 20-30 outlets, so we
-      search the topic, Gemini-triage each post into (asset, direction, target,
-      timeframe), cluster echoes by (asset, normalized price target), and Gemini-read one
-      representative per new forecast. English only; source count = reach.
 
 ANALYSIS ONLY: neither account is in accounts.ACCOUNTS; neither is written to
 trades.json / positions.json; neither is mirrored to IBKR. Surfaced on the
@@ -112,9 +105,7 @@ from monitor import (load_env, ENV_FILE,
                      GETXAPI_BASE, GETXAPI_POSTS_PATH, GETXAPI_COST_PER_CALL,
                      MAX_VISION_IMAGES, GEMINI_INPUT_PER_1M, GEMINI_OUTPUT_PER_1M,
                      GEMINI_THINKING, GEMINI_DEEP_THINKING,
-                     MODEL as EXTRACT_MODEL, EXTRACT_INPUT_PER_1M,
-                     EXTRACT_OUTPUT_PER_1M, EXTRACT_THINKING, _first_sentence,
-                     GeminiTally, report_gemini_outage)
+                     _first_sentence, GeminiTally, report_gemini_outage)
 
 # --- config ---------------------------------------------------------------
 HOME = os.path.dirname(os.path.abspath(__file__))
@@ -134,7 +125,7 @@ RUN_COST = cost_log.RunCost()
 GETXAPI_SEARCH_PATH = "/twitter/tweet/advanced_search"
 
 # Gemini 3.7 Flash (a step up from the cheap gemini-2.5-flash-lite the
-# tweet-signal pipeline and this file's own Kendrick triage use): we want a
+# tweet-signal pipeline used): we want a
 # careful read of dense on-chain commentary, and the vision pass needs a
 # multimodal model anyway. Same model the Cowen YouTube digest uses. Both calls
 # pin thinking_config=GEMINI_THINKING (budget 0) — Gemini Flash thinks by
@@ -301,74 +292,6 @@ CURRENT_VIEW_SCHEMA = {
 CURRENT_VIEW_TEXT_CHARS = 300
 
 
-# --- forecast-ledger mode (kendrick_sc) -----------------------------------
-# kendrick_sc is a TOPIC SEARCH where ONE research event (a Standard Chartered /
-# Geoff Kendrick price call) is echoed by 20-30 outlets. Per-post cards would be
-# 20-30 near-duplicates, so this feed runs in FORECAST-LEDGER mode: a cheap Gemini
-# triage extracts the forecast(s) from each new post, posts are CLUSTERED by
-# (asset, normalized price target -- so '$40K' and '$40,000' are one row while
-# ETH $4,000 vs $40,000 stay distinct), and only a genuinely NEW forecast
-# triggers the (expensive)
-# Gemini read of one representative post. Echoes of a known forecast just append a
-# source + bump the count. One ledger row per forecast; the source count IS the
-# signal (how widely the call was picked up). Dedup is semantic (the forecast),
-# not textual (text_sig), so differently-worded reports of one call still merge.
-TRIAGE_MODEL = EXTRACT_MODEL          # cheap gate (gemini-2.5-flash-lite); the
-                                     # analysis-tier MODEL is only used for new forecasts
-
-TRIAGE_BODY = (
-    "You triage a single X/Twitter post for whether it states or relays a "
-    "SPECIFIC crypto PRICE FORECAST or PRICE TARGET attributed to Standard "
-    "Chartered or its analyst Geoff Kendrick (Head of Digital Assets Research).\n"
-    "Set relevant=true ONLY if the post conveys such a call (an asset + a "
-    "directional view, with or without a numeric target/timeframe). Set "
-    "relevant=false for posts that merely name-drop Standard Chartered or "
-    "Kendrick without a crypto price call -- generic market recaps, ads, "
-    "unrelated banking news, or a trader's own opinion that does not relay an "
-    "SC/Kendrick call.\n"
-    "For EACH distinct forecast in the post, return:\n"
-    "- asset: the crypto TICKER in uppercase (BTC, ETH, XRP, AAVE, UNI, ...), "
-    "not the full name.\n"
-    "- direction: 'up', 'down', or 'neutral'.\n"
-    "- target: the price target or magnitude AS STATED, short (e.g. '$3,500', "
-    "'50x', '$200k', '$1M'); empty string if none is given.\n"
-    "- timeframe: the horizon, normalized to a 4-digit year when one is given or "
-    "implied ('by 2030'->'2030', 'end of 2025'->'2025'); else a short token "
-    "such as 'unspecified'.\n"
-    "A post may contain MULTIPLE DISTINCT forecasts (e.g. UNI to $100 AND AAVE "
-    "to $3,500) -> return one object each. BUT if a post lays out a multi-year "
-    "PATH or trajectory toward a single headline target for ONE asset (e.g. "
-    "yearly waypoints $1k/2026 ... $3.5k/2030), return ONLY the headline/final "
-    "target for that asset, not each intermediate year. If relevant=false, "
-    "return an empty forecasts list.\n"
-    "Return ONLY valid JSON matching the schema. No markdown, no preamble."
-)
-
-TRIAGE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relevant": {"type": "boolean"},
-        "forecasts": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "asset": {"type": "string"},
-                "direction": {"type": "string",
-                              "enum": ["up", "down", "neutral"]},
-                "target": {"type": "string"},
-                "timeframe": {"type": "string"},
-            },
-            "required": ["asset", "direction", "target", "timeframe"],
-            "additionalProperties": False,
-        }},
-    },
-    "required": ["relevant", "forecasts"],
-    "additionalProperties": False,
-}
-
-SOURCES_CAP = 60          # max sources stored per forecast (source_count is exact)
-SEEN_IDS_CAP = 1500       # bound the triaged-id high-water set
-
-
 # --- feed registry --------------------------------------------------------
 @dataclass(frozen=True)
 class Feed:
@@ -387,10 +310,6 @@ class Feed:
     # ordering: 'Latest' (newest-first) is required for the high-water stop.
     query: str = None
     product: str = "Latest"
-    # Forecast-ledger mode (search feeds only): cluster echoes of one research
-    # event into a single forecast row instead of one card per post. See the
-    # "forecast-ledger mode" block above and run_forecast_feed().
-    forecast_ledger: bool = False
     # Opt this feed's TEXT analysis into Gemini dynamic thinking (the chart
     # vision pass stays disabled regardless). Only worth it for dense, low-volume
     # reads -- kept off for the high-volume per-tweet feeds (ki/joao) where it adds
@@ -400,9 +319,7 @@ class Feed:
     # after a few new posts; this only bounds catch-up after a missed run.
     max_fetch: int = 40
     # Sibling file for the rolling "current view" synthesis (see the
-    # "rolling current view synthesis" block above). None (default, e.g.
-    # kendrick_sc) skips the feature -- forecast-ledger feeds already have
-    # their own "current state" view: the forecast table itself.
+    # "rolling current view synthesis" block above). None (default) skips it.
     current_view_file: str = None
     # Opt-in stricter pre-LLM gate (see _has_market_signal): text must carry a
     # concrete number (price/%/level) AND a crypto keyword, or the post is
@@ -662,41 +579,6 @@ FEEDS = {f.key: f for f in [
                                          # promo filler _has_analyzable_content
                                          # can't catch (real text either way)
     ),
-    Feed(
-        key="kendrick_sc",
-        account="",                      # topic search: no single timeline
-        display_name="Geoff Kendrick / Standard Chartered",
-        summaries_file=os.path.join(DATA_DIR, "kendrick_forecasts.json"),
-        forecast_ledger=True,            # one row per forecast, not per post
-        # deep_thinking was True (adaptive thinking on the forecast read) until
-        # a 2026-07-13 cost review: live A/B on real Cowen/tweet content showed
-        # dynamic thinking burned ~65-75% of output tokens on invisible
-        # reasoning with no measurable quality gain over thinking off. Kept
-        # False here; the mechanism stays available for a future feed that
-        # needs it.
-        deep_thinking=False,
-        # No account is dedicated to his calls; reputable outlets cover him only
-        # incidentally amid huge volume. So search the TOPIC and let every
-        # account's coverage flow in -- ~100% relevant, ~2-6 unique en posts/day.
-        query=('"Geoff Kendrick" OR ("Standard Chartered" '
-               '(bitcoin OR BTC OR crypto OR XRP OR ethereum OR ETH OR AAVE))'),
-        product="Latest",
-        only_langs=frozenset({"en"}),    # English coverage only (drops the many
-                                         # zh/es/vi/fr reposts of each headline)
-        analysis_persona=(
-            "You analyze a single X/Twitter post about Geoff Kendrick (Head of "
-            "Digital Assets Research at Standard Chartered) and/or Standard "
-            "Chartered's crypto research. Posts come from news outlets, analysts, "
-            "and traders relaying his price targets, forecasts, and research notes "
-            "on Bitcoin, XRP, AAVE, and other digital assets. Read the post as the "
-            "analyst commentary it relays: 'his' below refers to the directional "
-            "view expressed in the post (typically Standard Chartered's / "
-            "Kendrick's call)."),
-        vision_persona=(
-            "You read a price or on-chain chart image attached to a post relaying "
-            "Standard Chartered / Geoff Kendrick crypto research."),
-        max_fetch=60,                    # bursty; bounds catch-up after a gap
-    ),
 ]}
 
 
@@ -739,9 +621,10 @@ def _getxapi_get_retry(url):
     raise last
 
 
-def fetch_posts(feed, seen_ids):
+def fetch_posts(feed, seen_ids, max_pages=None):
     """Cursor-paginate the GetXAPI posts-only endpoint for the feed's account.
-    Scans the full bounded overlap window, including pages containing known IDs. Returns
+    Scans the full bounded overlap window, including pages containing known IDs
+    (`max_pages` stops earlier: the intraday --poll reads exactly 1 page). Returns
     (raw_tweets, n_calls). Keeps the RAW GetXAPI payloads (not the normalized
     shape) because we need the `lang` and retweet flags that _normalize_getxapi
     drops."""
@@ -761,6 +644,8 @@ def fetch_posts(feed, seen_ids):
             collected.append(tw)
         if not data.get("has_more"):
             break
+        if max_pages and calls >= max_pages:
+            break
         cursor = data.get("next_cursor")
         if not cursor or cursor in cursors:
             break
@@ -768,6 +653,22 @@ def fetch_posts(feed, seen_ids):
     if len(collected) >= feed.max_fetch and data.get("has_more"):
         print(f"WARNING: {feed.key}: fetch cap reached; older undiscovered posts may remain", file=sys.stderr)
     return collected, calls
+
+
+# Intraday --poll (cron every 3h): ONE GetXAPI page, and only posts younger than
+# this -- an older leftover (a post that keeps failing) waits for the daily run
+# instead of being re-billed on every poll. Keep it >= 2x the cron interval.
+POLL_MAX_AGE_H = 7.0
+_TWITTER_EPOCH_MS = 1288834974657
+
+
+def _tweet_age_hours(tw):
+    """Age from the snowflake id (chronological); unknown/odd id -> 0 (keep)."""
+    try:
+        ms = (int(tw["id"]) >> 22) + _TWITTER_EPOCH_MS
+    except (KeyError, ValueError, TypeError):
+        return 0.0
+    return (time.time() * 1000 - ms) / 3_600_000
 
 
 def fetch_search(feed, seen_ids):
@@ -897,11 +798,8 @@ def select_candidates(raw, seen_ids, feed, seen_sigs=frozenset()):
         gate = _has_market_signal if feed.require_market_signal else _has_analyzable_content
         if not gate(tw):
             continue                                  # contentless / no market signal
-        # Plain search feeds collapse verbatim reposts by text signature.
-        # Forecast-ledger feeds skip this -- they dedup SEMANTICALLY (by the
-        # extracted forecast), so differently-worded reports of one call still
-        # merge, and a shared boilerplate prefix must NOT drop a distinct call.
-        if feed.is_search and not feed.forecast_ledger:
+        # Search feeds collapse verbatim reposts by text signature.
+        if feed.is_search:
             sig = _content_sig(tw.get("text", ""))
             if sig and (sig in seen_sigs or sig in batch_sigs):
                 continue                              # verbatim repost of a story
@@ -1247,425 +1145,8 @@ def generate_current_view(gemini_client, feed, summaries):
     return view, in_tok, out_tok
 
 
-# --- forecast-ledger pipeline (kendrick_sc) -------------------------------
-def _norm_timeframe(tf):
-    """Normalize a forecast horizon into a clustering token: a 4-digit 20xx year
-    when present, else a short lowercased token, else 'unspecified'."""
-    s = (tf or "").strip().lower()
-    if not s:
-        return "unspecified"
-    m = re.search(r"\b(20[2-9]\d)\b", s)
-    return m.group(1) if m else s[:16]
-
-
-# Flow/size magnitudes (ETF inflows, AUM, market cap, TVL, "$X billion") are NOT
-# price targets and must not seed -- or key -- a row in this PRICE-forecast
-# ledger: "XRP $4-$8 billion in ETF inflows" is reach, not a price call.
-_NONPRICE_RE = re.compile(
-    r"inflow|outflow|aum|tvl|market\s*cap|mcap|\bvolume\b|liquidity|"
-    r"trillion|billion|\bbn\b", re.I)
-_PRICE_MULT = {"k": 1e3, "m": 1e6}     # thousand/million CAN be a per-coin price
-_SIZE_SUFFIX = {"b", "bn", "t"}        # billion/trillion = cap/flow, never a price
-
-
-def _target_value(t):
-    """Parse a price-target string to a float magnitude for clustering, or None
-    when it is not a plain per-coin price. The number is read from the START of
-    the string (after an optional '$') so timeframes like 'Q4 2025' don't parse
-    as a price; flow/size phrases and billion/trillion magnitudes ('$2.7T',
-    '$5bn') and '50x' all -> None; a range -> its first number;
-    '$40k'/'$40,000' -> 40000.0; sub-dollar '$.5' -> 0.5."""
-    s = (t or "").strip().lower()
-    if not s or _NONPRICE_RE.search(s):
-        return None
-    m = re.match(r"\$?\s*(\d[\d,]*(?:\.\d+)?|\.\d+)\s*(bn|[kmbt])?", s)
-    if not m:
-        return None
-    suf = m.group(2)
-    if not suf:
-        # '$150-200k': the magnitude suffix trails the SECOND bound but applies
-        # to both -- without this a $150,000-$200,000 range would read as $150.
-        m2 = re.match(r"\$?\s*[\d.,]+\s*(?:-|–|—|to)\s*\$?\s*[\d.,]+\s*"
-                      r"(bn|[kmbt])\b", s)
-        if m2:
-            suf = m2.group(1)
-    if suf in _SIZE_SUFFIX:          # billion/trillion is a size, not a price
-        return None
-    try:
-        v = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-    if suf:
-        v *= _PRICE_MULT[suf]
-    elif re.search(r"\dx\b", s):     # "50x" is a multiplier, not a price level
-        return None
-    return v
-
-
-def _forecast_identity(asset, target, direction=None):
-    """Cluster identity for an SC/Kendrick call: ASSET + its NORMALIZED price
-    target, so '$40K' and '$40,000' collapse into one row while ETH $4,000 and
-    ETH $40,000 stay distinct. Timeframe is deliberately NOT in the key -- the
-    same call is relayed with inconsistent horizons ('2030' vs 'unspecified'),
-    which is exactly what split near-identical forecasts across rows. Non-price
-    targets fall back to a text token; a target-less call to asset+direction."""
-    v = _target_value(target)
-    if v is not None:
-        return f"{asset}|p{v:g}"
-    tok = (target or "").strip().lower().replace(" ", "")[:16]
-    return f"{asset}|{tok}" if tok else f"{asset}|d{(direction or 'na')}"
-
-
-def _row_identity(f):
-    """Identity for an EXISTING ledger row: asset + its headline (first) target."""
-    targets = f.get("targets") or []
-    headline = next((t for t in targets if t and t.strip()), "")
-    return _forecast_identity((f.get("asset") or "").upper().strip(),
-                              headline, f.get("direction"))
-
-
-def _authority(tw):
-    """Sort key for picking the most authoritative source in a cluster: verified
-    first, then followers, then longer (more detailed) text."""
-    a = tw.get("author") or {}
-    return (1 if (a.get("isBlueVerified") or a.get("isVerified")) else 0,
-            a.get("followers") or 0, len(tw.get("text") or ""))
-
-
-def _source_of(tw, n):
-    a = tw.get("author") or {}
-    return {
-        "author": n.get("author") or a.get("userName"),
-        "url": tw.get("url") or f"https://x.com/{n.get('author')}/status/{n['id']}",
-        "followers": a.get("followers") or 0,
-        "verified": bool(a.get("isBlueVerified") or a.get("isVerified")),
-        "tweet_id": n["id"],
-        "created_at": n.get("created_at"),
-    }
-
-
-def triage_forecasts(gemini_client, text):
-    """Gemini gate: does this post relay an SC/Kendrick crypto forecast, and
-    which? Returns (result_dict|None, in_tok, out_tok)."""
-    try:
-        resp = gemini_client.models.generate_content(
-            model=TRIAGE_MODEL,
-            contents=text,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=TRIAGE_BODY,
-                response_mime_type="application/json",
-                response_json_schema=TRIAGE_SCHEMA,
-                thinking_config=EXTRACT_THINKING,
-                max_output_tokens=600,
-            ),
-        )
-    except genai_errors.APIError as e:
-        print(f"  [triage error] {type(e).__name__}: {e}", file=sys.stderr)
-        LLM_TALLY.fail()
-        return None, 0, 0
-    in_tok, out_tok = _gemini_usage(resp)
-    parsed = parse_response(resp, TRIAGE_SCHEMA, monitor._unescape_strings)
-    if parsed is None:
-        LLM_TALLY.fail()
-    else:
-        LLM_TALLY.ok()
-    return parsed, in_tok, out_tok
-
-
-def _merge_sources(rec, sources, targets):
-    """Fold new sources/targets into a forecast record. source_count is a running
-    total (each tweet is triaged once ever -> no double count); the stored sources
-    list is capped to the most authoritative SOURCES_CAP. best_source = the single
-    highest-authority source seen."""
-    have = {s["tweet_id"] for s in rec["sources"]}
-    for s in sources:
-        if s["tweet_id"] in have:
-            continue
-        have.add(s["tweet_id"])
-        rec["sources"].append(s)
-        rec["source_count"] = rec.get("source_count", 0) + 1
-        ca = s.get("created_at") or ""
-        if ca and ca > (rec.get("last_seen") or ""):
-            rec["last_seen"] = ca
-        if ca and ca < (rec.get("first_seen") or ca):
-            rec["first_seen"] = ca
-    for t in targets:
-        if t and t not in rec["targets"]:
-            rec["targets"].append(t)
-    rec["sources"].sort(key=lambda s: (bool(s.get("verified")),
-                                       s.get("followers") or 0), reverse=True)
-    if rec["sources"]:
-        b = rec["sources"][0]
-        rec["best_source"] = {"author": b["author"], "url": b["url"]}
-    rec["sources"] = rec["sources"][:SOURCES_CAP]
-
-
-def _new_forecast(key, cluster, sources, rep, analysis, chart):
-    """Build a fresh forecast record from a cluster + the Gemini read of its
-    representative post (analysis/chart may be None if the LLM call failed)."""
-    cas = [s["created_at"] for s in sources if s.get("created_at")]
-    analysis = analysis or {}
-    rec = {
-        "key": key, "asset": cluster["asset"], "direction": cluster["direction"],
-        "timeframe": cluster["timeframe"], "targets": [],
-        "first_seen": min(cas) if cas else rep.get("created_at"),
-        "last_seen": max(cas) if cas else rep.get("created_at"),
-        "source_count": 0, "sources": [], "best_source": None,
-        "rep_author": rep.get("author"),
-        "analyzed_at": datetime.now(timezone.utc).isoformat(),
-        "media": rep.get("media") or [],
-        "has_chart": False, "chart_trend": None, "chart_summary": None,
-        "overall_sentiment": analysis.get("overall_sentiment"),
-        "market_view": analysis.get("market_view"),
-        "summary": analysis.get("summary"),
-        "key_levels": analysis.get("key_levels") or [],
-        "top_themes": analysis.get("top_themes") or [],
-    }
-    if chart:
-        rec["has_chart"] = True
-        rec["chart_trend"] = chart.get("chart_trend")
-        rec["chart_summary"] = chart.get("chart_summary")
-    _merge_sources(rec, sources, cluster["targets"])
-    return rec
-
-
 def _load_ledger_strict(path, default):
     return load_ledger(path, default)
-
-
-def _load_forecast_ledger(path):
-    """Forecast ledger file is a dict {seen_ids, forecasts} (NOT a bare list like
-    the post-feed ledgers). Missing -> empty skeleton; corrupt -> raises."""
-    data = _load_ledger_strict(path, {})
-    data.setdefault("seen_ids", [])
-    data.setdefault("forecasts", [])
-    if (not isinstance(data["seen_ids"], list)
-            or not all(isinstance(i, str) for i in data["seen_ids"])
-            or not isinstance(data["forecasts"], list)
-            or not all(isinstance(r, dict) for r in data["forecasts"])):
-        raise ValueError(f"Invalid forecast ledger: {path}")
-    return data
-
-
-def _merge_into(dst, src):
-    """Fold forecast row `src` into `dst` (same identity). Callers fold the
-    lower-reach row into the higher-reach one, so dst's narrative survives;
-    src's sources/targets are absorbed, the seen window widened, and gaps filled.
-    source_count stays a reach total: dst + src minus the overlap we can see."""
-    before = dst.get("source_count", 0)
-    have = {s["tweet_id"] for s in dst.get("sources") or []}
-    overlap = sum(1 for s in (src.get("sources") or []) if s.get("tweet_id") in have)
-    # Only absorb src targets that normalize to dst's own identity -- a legacy
-    # row can carry foreign strings (a '$150K' bull target on a $60K bear row)
-    # that must not leak into the merged row's displayed targets.
-    dkey = dst.get("key") or _row_identity(dst)
-    dasset = (dst.get("asset") or "").upper().strip()
-    keep = [t for t in (src.get("targets") or [])
-            if _forecast_identity(dasset, t, dst.get("direction")) == dkey]
-    _merge_sources(dst, src.get("sources") or [], keep)
-    dst["source_count"] = before + (src.get("source_count", 0) - overlap)
-    if src.get("first_seen") and (not dst.get("first_seen")
-                                  or src["first_seen"] < dst["first_seen"]):
-        dst["first_seen"] = src["first_seen"]
-    if src.get("last_seen") and (not dst.get("last_seen")
-                                 or src["last_seen"] > dst["last_seen"]):
-        dst["last_seen"] = src["last_seen"]
-    if dst.get("timeframe") in (None, "", "unspecified") \
-            and src.get("timeframe") not in (None, "", "unspecified"):
-        dst["timeframe"] = src["timeframe"]
-    for k in ("market_view", "summary", "overall_sentiment", "chart_trend",
-              "chart_summary", "rep_author", "analyzed_at"):
-        if not dst.get(k) and src.get(k):
-            dst[k] = src[k]
-    if not dst.get("has_chart") and src.get("has_chart"):
-        dst["has_chart"] = True
-        dst["media"] = dst.get("media") or src.get("media") or []
-    for k in ("key_levels", "top_themes"):
-        cur = dst.setdefault(k, list(dst.get(k) or []))
-        for x in src.get(k) or []:
-            if x not in cur:
-                cur.append(x)
-
-
-def _recluster_forecasts(rows):
-    """Re-key existing rows onto the current identity scheme (asset + normalized
-    price target) and MERGE any that now collide -- migrates a legacy
-    {asset|timeframe} ledger and is idempotent on already-clean data. Returns a
-    dict keyed by identity; the highest-reach row in each group is the base, so
-    its narrative is kept."""
-    out = {}
-    for f in sorted(rows, key=lambda r: r.get("source_count") or 0, reverse=True):
-        key = _row_identity(f)
-        if key in out:
-            _merge_into(out[key], f)
-        else:
-            g = dict(f)
-            g["key"] = key
-            # own copies of the lists _merge_into appends to, so folding a later
-            # row never mutates the original input row's shared lists.
-            for lk in ("sources", "targets", "key_levels", "top_themes", "media"):
-                if g.get(lk) is not None:
-                    g[lk] = list(g[lk])
-            out[key] = g
-    return out
-
-
-def _write_forecast_ledger(feed, ledger, forecasts, seen):
-    """Persist the forecast ledger newest-first with a capped seen-id high-water."""
-    ledger["forecasts"] = sorted(forecasts.values(),
-                                 key=lambda f: f.get("last_seen") or "",
-                                 reverse=True)
-    ledger["seen_ids"] = sorted(
-        seen, key=lambda x: int(x) if x.isdigit() else 0)[-SEEN_IDS_CAP:]
-    os.makedirs(DATA_DIR, exist_ok=True)
-    write_json_atomic(feed.summaries_file, ledger)
-
-
-def run_forecast_feed(feed, gemini_client, args):
-    """kendrick_sc pipeline: Gemini triage -> cluster by (asset, price target) ->
-    Gemini read of one representative per NEW forecast; echoes just add a source.
-    One ledger row per forecast (vs one per post)."""
-    print(f"\n=== {feed.display_name} (forecast ledger; search) ===")
-    ledger = _load_forecast_ledger(feed.summaries_file)
-    seen = set(map(str, ledger["seen_ids"]))
-    # Re-cluster on load: migrates a legacy {asset|timeframe} ledger onto the
-    # current asset+price-target identity and collapses any rows that now merge.
-    forecasts = _recluster_forecasts(ledger["forecasts"])
-    migrated = len(forecasts) != len(ledger["forecasts"])
-
-    force_ids = set(args.force or [])
-    pending = PendingInputs(feed.summaries_file, "id", args.dry_run)
-    pending.acknowledge(seen - force_ids)
-    raw, calls = discover(pending, lambda: fetch_search(feed, set() if force_ids else seen), ([], 0))
-    raw = list({**pending.rows, **{str(t["id"]): t for t in raw}}.values())
-    RUN_COST.getxapi_usd += calls * GETXAPI_COST_PER_CALL
-    print(f"Fetched {len(raw)} raw posts in {calls} GetXAPI call(s) "
-          f"(${calls * GETXAPI_COST_PER_CALL:.4f})")
-
-    if force_ids:
-        by_id = {str(t.get("id")): t for t in raw}
-        candidates = [by_id[i] for i in force_ids if i in by_id]
-    else:
-        candidates = select_candidates(raw, seen, feed)
-        pending.add(candidates)
-        if args.limit is not None:
-            candidates = candidates[:args.limit]
-    pending.add(candidates)
-    if not candidates:
-        print("No new posts to process.")
-        if migrated and not args.dry_run:   # persist the on-load re-cluster
-            _write_forecast_ledger(feed, ledger, forecasts, seen)
-            print(f"Re-clustered ledger -> {len(forecasts)} forecasts")
-        return
-
-    # 1) Gemini triage every new post; a post is marked seen only once triage
-    #    SUCCEEDED -- a transient API/parse failure leaves the id unseen so the
-    #    next run re-triages it from the durable pending queue.
-    triaged, tri_in, tri_out = [], 0, 0
-    for tw in candidates:
-        n = _normalize_getxapi(tw)
-        res, i_t, o_t = triage_forecasts(gemini_client, n.get("text", ""))
-        tri_in += i_t
-        tri_out += o_t
-        if res is None:
-            continue
-        seen.add(n["id"])
-        if res.get("relevant") and res.get("forecasts"):
-            triaged.append((tw, n, res["forecasts"]))
-    print(f"Triaged {len(candidates)} (Gemini); {len(triaged)} carry a forecast")
-
-    # 2) cluster echoes of one call by (asset + normalized price target); the
-    #    timeframe is kept only for display, never for keying (it is too noisy).
-    clusters = {}
-    for tw, n, fcs in triaged:
-        for fc in fcs:
-            asset = (fc.get("asset") or "").upper().strip()
-            # Gemini occasionally returns a contract address or a phrase instead
-            # of a ticker; a 42-char hex "asset" must not become a public row.
-            if (not asset or len(asset) > 12
-                    or re.match(r"0X[0-9A-F]{6,}", asset)):
-                continue
-            t = (fc.get("target") or "").strip()
-            key = _forecast_identity(asset, t, fc.get("direction"))
-            tf = _norm_timeframe(fc.get("timeframe"))
-            c = clusters.setdefault(key, {"asset": asset,
-                                          "direction": fc.get("direction"),
-                                          "timeframe": tf, "targets": [],
-                                          "tweets": []})
-            if t and t not in c["targets"]:
-                c["targets"].append(t)
-            if c["timeframe"] in ("", "unspecified") and tf not in ("", "unspecified"):
-                c["timeframe"] = tf      # prefer a concrete year for display
-            c["tweets"].append((tw, n))
-
-    # 3) new forecast -> Gemini a representative; known forecast -> add sources
-    ana_in = ana_out = 0
-    new_keys, upd_keys = [], []
-    for key, c in clusters.items():
-        sources = [_source_of(tw, n) for tw, n in c["tweets"]]
-        if key in forecasts:
-            _merge_sources(forecasts[key], sources, c["targets"])
-            upd_keys.append(key)
-            continue
-        # A non-price-keyed cluster ('50x', a range rephrase) whose raw target
-        # already sits on an existing row of the same asset is an ECHO of that
-        # call, not a new forecast -- credit its reach there instead of minting
-        # a duplicate row and paying a duplicate Gemini read.
-        if c["targets"] and _target_value(c["targets"][0]) is None:
-            norm = {t.strip().lower().replace(" ", "") for t in c["targets"]}
-            alt = next((k for k, f in forecasts.items()
-                        if f.get("asset") == c["asset"] and any(
-                            (t or "").strip().lower().replace(" ", "") in norm
-                            for t in f.get("targets") or [])), None)
-            if alt:
-                _merge_sources(forecasts[alt], sources, [])
-                upd_keys.append(alt)
-                continue
-        rep_tw, rep = max(c["tweets"], key=lambda p: _authority(p[0]))
-        date = (rep.get("created_at") or "")[:10]
-        analysis, a_i, a_o = analyze_text(gemini_client, feed, date,
-                                          rep.get("text", ""),
-                                          rep.get("author") or "")
-        ana_in += a_i
-        ana_out += a_o
-        if analysis is None:
-            # Transient Gemini failure: creating the row now would freeze it
-            # narrative-less forever (echoes never re-read). Un-see the
-            # cluster's posts so the next run re-triages and re-reads it.
-            for _, nn in c["tweets"]:
-                seen.discard(nn["id"])
-            print(f"  SKIP {key}: analysis failed, retrying next run")
-            continue
-        chart, media = None, rep.get("media") or []
-        if media and not args.no_vision:
-            chart, ci, co = analyze_chart(gemini_client, feed, media, date,
-                                          rep.get("text", ""),
-                                          rep.get("author") or "")
-            ana_in += ci
-            ana_out += co
-        forecasts[key] = _new_forecast(key, c, sources, rep, analysis, chart)
-        new_keys.append(key)
-        print(f"  NEW {key}: {forecasts[key]['source_count']} src "
-              f"-> {forecasts[key].get('overall_sentiment')}")
-    for key in upd_keys:
-        print(f"  +src {key}: now {forecasts[key]['source_count']}")
-
-    hcost = tri_in / 1e6 * EXTRACT_INPUT_PER_1M + tri_out / 1e6 * EXTRACT_OUTPUT_PER_1M
-    scost = ana_in / 1e6 * GEMINI_INPUT_PER_1M + ana_out / 1e6 * GEMINI_OUTPUT_PER_1M
-    RUN_COST.llm_usd += hcost + scost
-    print(f"Triage Gemini in={tri_in} out={tri_out} (${hcost:.4f}); "
-          f"Analysis Gemini in={ana_in} out={ana_out} (${scost:.4f}); "
-          f"{len(new_keys)} new, {len(upd_keys)} updated")
-
-    if args.dry_run:
-        ordered = sorted(forecasts.values(),
-                         key=lambda f: f.get("last_seen") or "", reverse=True)
-        print("[dry-run] not writing; ledger preview (newest first):")
-        print(json.dumps(ordered, indent=2, ensure_ascii=False)[:5000])
-        return
-    _write_forecast_ledger(feed, ledger, forecasts, seen)
-    pending.acknowledge(seen)
-    print(f"Wrote {len(forecasts)} forecasts -> {feed.summaries_file}")
 
 
 def _try_dispatch(feed, records, args):
@@ -1692,8 +1173,6 @@ def _dispatch_trade_alerts(feed, records, args):
 @report_discovery_errors
 def run_feed(feed, gemini_client, args):
     """Process one feed end-to-end: fetch -> filter -> analyze -> write ledger."""
-    if feed.forecast_ledger:                 # kendrick_sc: forecast rows, not posts
-        return run_forecast_feed(feed, gemini_client, args)
     where = f"search: {feed.query}" if feed.is_search else f"@{feed.account}"
     print(f"\n=== {feed.display_name} ({where}) ===")
     summaries = _load_ledger_strict(feed.summaries_file, [])
@@ -1707,10 +1186,12 @@ def run_feed(feed, gemini_client, args):
     # stop-set) so a forced id OLDER than the high-water mark is still reached;
     # normal runs also scan the full bounded overlap window.
     force_ids = set(args.force or [])
+    poll = getattr(args, "poll", False)      # intraday: 1 page, fresh posts, no view
     fetch = fetch_search if feed.is_search else fetch_posts
+    fetch_kw = {"max_pages": 1} if poll else {}
     pending = PendingInputs(feed.summaries_file, "id", args.dry_run)
     pending.acknowledge(seen - force_ids)
-    raw, calls = discover(pending, lambda: fetch(feed, set() if force_ids else seen), ([], 0))
+    raw, calls = discover(pending, lambda: fetch(feed, set() if force_ids else seen, **fetch_kw), ([], 0))
     raw = list({**pending.rows, **{str(t["id"]): t for t in raw}}.values())
     RUN_COST.getxapi_usd += calls * GETXAPI_COST_PER_CALL
     print(f"Fetched {len(raw)} raw posts in {calls} GetXAPI call(s) "
@@ -1725,6 +1206,8 @@ def run_feed(feed, gemini_client, args):
                   file=sys.stderr)
     else:
         candidates = select_candidates(raw, seen, feed, seen_sigs)
+        if poll:
+            candidates = [t for t in candidates if _tweet_age_hours(t) <= POLL_MAX_AGE_H]
         pending.add(candidates)
         if args.limit is not None:
             candidates = candidates[:args.limit]
@@ -1735,7 +1218,7 @@ def run_feed(feed, gemini_client, args):
         # Alerts first (pending sends must go out), but a failure there must not
         # skip the current-view refresh -- and vice versa: re-raised afterwards.
         alert_error = _try_dispatch(feed, summaries, args)
-        if not args.dry_run:
+        if not args.dry_run and not poll:
             refresh_current_view(gemini_client, feed, summaries, _select_current_view_window, generate_current_view,
                                  GEMINI_INPUT_PER_1M, GEMINI_OUTPUT_PER_1M, RUN_COST)
         if alert_error:
@@ -1775,7 +1258,8 @@ def run_feed(feed, gemini_client, args):
         joao_levels.rebuild(merged)
 
     alert_error = _try_dispatch(feed, merged, args)
-    refresh_current_view(gemini_client, feed, merged, _select_current_view_window, generate_current_view,
+    if not poll:        # the daily run synthesizes once; per-poll views would flood sentiment_history
+        refresh_current_view(gemini_client, feed, merged, _select_current_view_window, generate_current_view,
                                  GEMINI_INPUT_PER_1M, GEMINI_OUTPUT_PER_1M, RUN_COST)
     if alert_error:
         raise alert_error
@@ -1794,12 +1278,18 @@ def main():
                     help="analyze and print, but do not write the summaries file")
     ap.add_argument("--no-vision", action="store_true",
                     help="skip the Gemini chart-image vision pass")
+    ap.add_argument("--poll", action="store_true",
+                    help="intraday check of one user-timeline feed: 1 GetXAPI page, "
+                         "only posts from the last %gh, no current-view refresh "
+                         "(requires --feed; not with --force)" % POLL_MAX_AGE_H)
     args = ap.parse_args()
     if args.limit is not None and args.limit < 0:
         ap.error("--limit must be nonnegative")
 
     if args.force and not args.feed:
         ap.error("--force requires --feed (one feed at a time)")
+    if args.poll and (not args.feed or args.force or FEEDS[args.feed].is_search):
+        ap.error("--poll needs --feed <user-timeline feed> and no --force")
 
     load_env(ENV_FILE)
     if not os.environ.get("GOOGLE_API_KEY") or not os.environ.get("GETXAPI_KEY"):

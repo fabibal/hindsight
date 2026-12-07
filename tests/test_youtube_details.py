@@ -76,7 +76,26 @@ def test_frames_retain_link_on_failure_and_drop_out_of_range(tmp_path, monkeypat
     assert list(tmp_path.iterdir()) == []
 
 
+def test_upcoming_live_stream_is_skipped_without_analysis(monkeypatch):
+    monkeypatch.setattr(yt, 'live_status', lambda _: 'is_upcoming')
+    monkeypatch.setattr(yt, 'analyze', Mock(side_effect=AssertionError('analyzed a stream that has not started')))
+    records, tin, tout = yt.process([dict(video_id='hlSmydePp00', title='u', published='2026-11-25',
+                                          url='https://www.youtube.com/watch?v=hlSmydePp00')],
+                                    object(), yt.CHANNELS['jesse_olson'])
+    assert records == [] and (tin, tout) == (0, 0)
+    assert yt.LLM_TALLY.errors == 0
+
+
+def test_live_status_is_unknown_not_an_error_when_ytdlp_fails(monkeypatch):
+    monkeypatch.setattr(video_frames.subprocess, 'run', Mock(return_value=SimpleNamespace(returncode=1, stdout=b'')))
+    assert video_frames.live_status('hlSmydePp00') is None
+    monkeypatch.setattr(video_frames.subprocess, 'run',
+                        Mock(return_value=SimpleNamespace(returncode=0, stdout=b'is_upcoming\n')))
+    assert video_frames.live_status('hlSmydePp00') == 'is_upcoming'
+
+
 def test_dry_run_does_not_save_frames(monkeypatch):
+    monkeypatch.setattr(yt, 'live_status', lambda _: 'was_live')
     monkeypatch.setattr(yt, 'inspect_video', lambda _: dict(chapters=[], duration=60))
     monkeypatch.setattr(yt, 'analyze', lambda *args: (analysis(), 0, 0))
     save = Mock(side_effect=AssertionError('Dry run saved frames'))

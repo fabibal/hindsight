@@ -10,6 +10,28 @@ VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_FRAMES = 3
 
 
+def live_status(video_id):
+    """yt-dlp live_status ('is_upcoming', 'is_live', 'was_live', 'not_live', ...) or
+    None when it can't be read (the caller then proceeds as before). Needs no formats,
+    so a scheduled stream that has not started still answers 'is_upcoming'."""
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise ValueError("Invalid YouTube video ID")
+    cmd = [sys.executable, "-m", "yt_dlp", "--skip-download", "--no-playlist",
+           "--quiet", "--no-warnings", "--socket-timeout", "15", "--retries", "1",
+           "--ignore-no-formats-error", "--print", "%(live_status)s"]
+    deno = Path.home() / ".deno/bin/deno"
+    if deno.is_file():
+        cmd += ["--js-runtimes", f"deno:{deno}"]
+    cmd.append(f"https://www.youtube.com/watch?v={video_id}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode:
+        return None
+    return result.stdout.decode("utf-8", "replace").strip() or None
+
+
 def inspect_video(video_id):
     """Keep signed stream URLs in memory only; ledgers store chapters and images."""
     if not VIDEO_ID_RE.fullmatch(video_id):

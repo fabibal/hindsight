@@ -18,7 +18,7 @@ def test_non_trading_tabs_do_not_warm_prices(monkeypatch, tab):
     def forbidden(*args, **kwargs):
         raise AssertionError('Irrelevant tab requested price data')
     monkeypatch.setattr(dash, 'warm_prices', forbidden)
-    assert len(dash.refresh_influencers(0, tab)) == 13
+    assert len(dash.refresh_influencers(0, tab)) == 12
 
 
 def test_intraday_close_expires_instead_of_being_cached_forever(monkeypatch):
@@ -46,10 +46,10 @@ def test_retired_feature_absent_and_remaining_tabs_switch():
             assert 'reddit' not in client.get(url).get_data(as_text=True).lower()
     tabs = ['BenCowen', 'JesseOlson',
             'KiYoungJu', 'JoaoWedson', 'DorkChicken', 'DaanCrypto', 'DonAlt',
-            'CowenX', 'Glassnode', 'Truecrypto', 'GeoffKendrick', 'MakeItCount', 'JoaoLevels']
+            'CowenX', 'Glassnode', 'Truecrypto', 'MakeItCount', 'JoaoLevels']
     for tab in tabs:
         result = dash.switch_influencer_subtab(tab)
-        assert len(result) == 13
+        assert len(result) == 12
         assert sum(style['display'] == 'block' for style in result) == 1
     assert all(style['display'] == 'none'
                for style in dash.switch_influencer_subtab('Consensus'))
@@ -108,7 +108,7 @@ def test_consensus_sources_open_their_feed_view(monkeypatch):
         back = dash.refresh_consensus(0, target)
         assert [c.id for c in _walk(back[0]) if isinstance(c, dash.html.Button)] == \
             [{'type': 'open-view', 'view': 'Consensus'}]
-    assert dash.refresh_consensus(0, 'GeoffKendrick') == []
+    assert dash.refresh_consensus(0, 'JoaoLevels') == []
 
 
 def test_twitter_section_shows_two_weeks_but_at_least_limit(monkeypatch):
@@ -181,24 +181,6 @@ def test_btc_level_map_draws_structured_levels_by_role(monkeypatch):
     assert sum('lvl-target lvl-old' in c for c in classes) == 1      # 12 days old
     assert 'No levels yet' not in str(chart)      # prose alone no longer makes a row
     assert dash.btc_level_map([('B', {'stance_summary': 'x'})]) is None
-
-
-def test_kendrick_forecasts_are_graded_against_the_price_path(monkeypatch):
-    import pandas as pd
-    ohlc = pd.DataFrame({'High': [90_000, 101_000, 95_000],
-                              'Low': [80_000, 90_000, 85_000]},
-                             index=['2024-06-01', '2024-12-05', '2025-06-01'])
-    monkeypatch.setattr(dash, 'get_ohlc', lambda *a, **k: ohlc)
-    monkeypatch.setattr(dash, 'get_price', lambda *a: 84_000.0)
-    seen = '2026-07-01T00:00:00+00:00'
-    assert dash._kndr_progress({'asset': 'BTC', 'timeframe': '2024', 'first_seen': seen},
-                               100_000) == {'state': 'hit', 'date': '2024-12-05'}
-    assert dash._kndr_progress({'asset': 'BTC', 'timeframe': '2025', 'first_seen': seen},
-                               126_000) == {'state': 'missed'}
-    still_open = dash._kndr_progress(
-        {'asset': 'BTC', 'timeframe': '2030', 'first_seen': seen}, 168_000)
-    assert still_open['state'] == 'open' and round(still_open['to_go']) == 100
-    assert dash._kndr_progress({'asset': 'RWA', 'timeframe': '2030'}, 10) is None
 
 
 def test_credit_runway_from_balance_snapshots():

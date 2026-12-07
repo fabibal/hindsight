@@ -102,7 +102,7 @@ def models_in_use():
     return sorted({
         monitor.MODEL, monitor.VISION_MODEL,
         youtube_monitor.MODEL,
-        twitter_digest.MODEL, twitter_digest.TRIAGE_MODEL,
+        twitter_digest.MODEL,
     })
 
 

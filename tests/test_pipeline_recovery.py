@@ -203,15 +203,6 @@ def test_native_parse_failure_counts_as_failure(monkeypatch):
     assert tally.calls == 0 and tally.errors == 1
 
 
-def test_forecast_wrong_shape_is_preserved(tmp_path):
-    path = tmp_path / 'ledger.json'
-    for content in ['[]', '{"seen_ids": {}, "forecasts": []}', '{"forecasts": [null]}']:
-        path.write_text(content)
-        with pytest.raises(ValueError):
-            tw._load_forecast_ledger(path)
-        assert path.read_text() == content
-
-
 def test_nonfinite_write_does_not_replace_good_ledger(tmp_path):
     from storage import write_json_atomic
     path = tmp_path / 'ledger.json'

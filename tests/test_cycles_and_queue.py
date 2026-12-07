@@ -29,6 +29,47 @@ def test_pagination_continues_past_seen_pinned_post(monkeypatch):
     assert calls == 2 and {x['id'] for x in raw} == {'1', '2', '3'}
 
 
+def test_poll_reads_exactly_one_page(monkeypatch):
+    feed = next(iter(tw.FEEDS.values()))
+    calls = []
+    def page(_):
+        calls.append(1)
+        return {'tweets': [{'id': str(len(calls))}], 'has_more': True, 'next_cursor': f'c{len(calls)}'}
+    monkeypatch.setattr(tw, '_getxapi_get_retry', page)
+    raw, n = tw.fetch_posts(feed, set(), max_pages=1)
+    assert n == 1 and len(calls) == 1 and len(raw) == 1
+
+
+def _snowflake(age_h):
+    import time
+    return str(((int(time.time() * 1000) - int(age_h * 3_600_000)) - tw._TWITTER_EPOCH_MS) << 22)
+
+
+def test_poll_run_skips_stale_posts_and_current_view(tmp_path, monkeypatch):
+    feed = replace(next(f for f in tw.FEEDS.values() if not f.is_search),
+                   summaries_file=str(tmp_path/'x.json'))
+    args = SimpleNamespace(force=None, limit=None, dry_run=False, no_vision=True, poll=True)
+    fresh = {'id': _snowflake(2), 'text': 'new', 'created_at': '2026-12-06'}
+    stale = {'id': _snowflake(30), 'text': 'old', 'created_at': '2026-12-05'}
+    seen_kw = []
+    def fetch(feed_, seen, **kw):
+        seen_kw.append(kw)
+        return [fresh, stale], 1
+    monkeypatch.setattr(tw, 'fetch_posts', fetch)
+    monkeypatch.setattr(tw, 'select_candidates', lambda raw, seen, *a: [r for r in raw if r['id'] not in seen])
+    done = []
+    def process(todo, *a, **kw):
+        done.append([t['id'] for t in todo])
+        return ([dict(tweet_id=t['id'], created_at=t['created_at']) for t in todo], 0, 0)
+    monkeypatch.setattr(tw, 'process', process)
+    def no_view(*a):
+        raise AssertionError('poll must not synthesize a current view')
+    monkeypatch.setattr(tw, 'refresh_current_view', no_view)
+    tw.run_feed(feed, None, args)
+    assert seen_kw == [{'max_pages': 1}] and done == [[fresh['id']]]
+    assert [r['tweet_id'] for r in json.loads((tmp_path/'x.json').read_text())] == [fresh['id']]
+
+
 def test_youtube_failed_video_retried_after_leaving_rss(tmp_path, monkeypatch):
     channel = replace(next(iter(yt.CHANNELS.values())), summaries_file=str(tmp_path/'yt.json'))
     args = SimpleNamespace(force=None, limit=None, dry_run=False)
@@ -49,7 +90,7 @@ def test_youtube_failed_video_retried_after_leaving_rss(tmp_path, monkeypatch):
 
 
 def test_x_failed_post_retried_after_leaving_window(tmp_path, monkeypatch):
-    feed = replace(next(f for f in tw.FEEDS.values() if not f.forecast_ledger),
+    feed = replace(next(iter(tw.FEEDS.values())),
                    summaries_file=str(tmp_path/'x.json'))
     args = SimpleNamespace(force=None, limit=None, dry_run=False, no_vision=True)
     raw = {'id': 'old', 'text': 'Market update', 'created_at': '2026-09-01'}
@@ -82,24 +123,6 @@ def test_rss_outage_still_processes_pending_and_reports_failure(tmp_path, monkey
         yt.run_channel(channel, None, args)
     assert json.loads((tmp_path/'yt.json').read_text()) == [row]
     assert PendingInputs(channel.summaries_file, 'video_id').rows == {}
-
-
-def test_kendrick_failed_triage_keeps_raw_input(tmp_path, monkeypatch):
-    feed = replace(next(f for f in tw.FEEDS.values() if f.forecast_ledger),
-                   summaries_file=str(tmp_path/'kendrick.json'))
-    args = SimpleNamespace(force=None, limit=None, dry_run=False, no_vision=True)
-    raw = {'id': '123', 'text': 'Forecast', 'created_at': '2026-09-01'}
-    batches = iter([([raw], 1), ([], 1)])
-    triages = iter([(None, 0, 0), ({'relevant': False, 'forecasts': []}, 0, 0)])
-    monkeypatch.setattr(tw, 'fetch_search', lambda *a: next(batches))
-    monkeypatch.setattr(tw, 'select_candidates', lambda raw, seen, *a: [r for r in raw if r['id'] not in seen])
-    monkeypatch.setattr(tw, '_normalize_getxapi', lambda row: row)
-    monkeypatch.setattr(tw, 'triage_forecasts', lambda *a: next(triages))
-    tw.run_feed(feed, None, args)
-    assert '123' in PendingInputs(feed.summaries_file, 'id').rows
-    tw.run_feed(feed, None, args)
-    assert PendingInputs(feed.summaries_file, 'id').rows == {}
-    assert json.loads((tmp_path/'kendrick.json').read_text())['seen_ids'] == ['123']
 
 
 def test_current_view_input_carries_levels_and_text():

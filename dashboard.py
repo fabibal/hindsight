@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Plotly Dash dashboard for the X / YouTube analysis digests (Consensus panel,
-per-feed card views, Geoff Kendrick forecast table).
+per-feed card views, Joao levels).
 
-Reads data/*_summaries.json, *_current_view.json, sentiment_history.json and
-kendrick_forecasts.json (written by twitter_digest.py / youtube_monitor.py).
-Prices (BTC, Kendrick assets) come from yfinance, refreshed by a background
+Reads data/*_summaries.json, *_current_view.json, sentiment_history.json
+(written by twitter_digest.py / youtube_monitor.py).
+Prices (BTC, Joao positions) come from yfinance, refreshed by a background
 warmer. Auto-refreshes every 60s.
 
 Visual style matches the other dashboards on this host (paper_trader /
@@ -372,7 +372,7 @@ _ohlc_cache = {}   # (symbol, start) -> (DataFrame[High,Low] | None, ts)
 def get_ohlc(symbol, start_date, max_age=PRICE_TTL):
     """Daily High/Low DataFrame (index = 'YYYY-MM-DD') from start_date to now,
     kept `max_age` seconds. Used to resolve influencer calls against the price
-    path and to grade the Kendrick forecasts."""
+    path."""
     now = time.time()
     key = (symbol, start_date)
     hit = _ohlc_cache.get(key)
@@ -430,7 +430,7 @@ app.index_string = """<!DOCTYPE html>
       }
       .is-focused:not(.is-open) > .Select-control,
       .Select__control--is-focused { border-color: #58a6ff !important; }
-      /* click-to-expand rows (Kendrick forecasts, setups, table views): no
+      /* click-to-expand rows (setups, table views): no
          native marker, row hover affordance, the ▸ glyph turns when open */
       details > summary { list-style: none; }
       details > summary::-webkit-details-marker { display: none; }
@@ -576,14 +576,6 @@ app.index_string = """<!DOCTYPE html>
         #status-row { font-size: 0.62rem !important;
                       padding: 5px 8px !important;
                       line-height: 1.45 !important; }
-        /* Kendrick forecast rows: stack on phones so target prices never
-           truncate ("$3,5..." -> full "$3,500"). The summary wraps and the
-           targets take their own full-width line (asset+direction on line 1,
-           targets on line 2, meta below). Desktop keeps the 1-line ellipsis. */
-        .kndr-summary { flex-wrap: wrap !important; row-gap: 5px !important; }
-        .kndr-targets { flex: 1 1 100% !important; min-width: 0 !important;
-                        white-space: normal !important; overflow: visible !important;
-                        text-overflow: clip !important; }
       }
     </style>
   </head>
@@ -911,7 +903,6 @@ DONALT_SUMMARIES_FILE = os.path.join(DATA_DIR, "donalt_summaries.json")
 COWEN_X_SUMMARIES_FILE = os.path.join(DATA_DIR, "cowen_x_summaries.json")
 GLASSNODE_SUMMARIES_FILE = os.path.join(DATA_DIR, "glassnode_summaries.json")
 TRUECRYPTO_SUMMARIES_FILE = os.path.join(DATA_DIR, "truecrypto_summaries.json")
-KENDRICK_FORECASTS_FILE = os.path.join(DATA_DIR, "kendrick_forecasts.json")
 KI_CURRENT_VIEW_FILE = os.path.join(DATA_DIR, "ki_young_ju_current_view.json")
 JOAO_CURRENT_VIEW_FILE = os.path.join(DATA_DIR, "joao_wedson_current_view.json")
 DORKCHICKEN_CURRENT_VIEW_FILE = os.path.join(DATA_DIR, "dorkchicken_current_view.json")
@@ -1008,19 +999,6 @@ def load_glassnode_current_view():
 
 def load_truecrypto_current_view():
     return _load_current_view(TRUECRYPTO_CURRENT_VIEW_FILE)
-
-
-def load_kendrick_forecasts():
-    """Standard Chartered / Geoff Kendrick forecast ledger (one row per forecast,
-    written by twitter_digest.py's forecast-ledger mode). The file is a dict
-    {seen_ids, forecasts} -- return just the forecasts list."""
-    try:
-        with open(KENDRICK_FORECASTS_FILE) as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return []
-    fc = data.get("forecasts") if isinstance(data, dict) else data
-    return fc if isinstance(fc, list) else []
 
 
 def _tw_title(text):
@@ -1135,357 +1113,6 @@ def twitter_section(summaries, limit=8, who="@ki_young_ju", days=14):
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
     recent = sum((p.get("created_at") or "")[:10] >= cutoff for p in ordered)
     return [_tw_card(p) for p in ordered[:max(limit, recent)]]
-
-
-# --- Kendrick / Standard Chartered forecast ledger ------------------------
-# Unlike the per-post feeds above, kendrick_sc is a forecast LEDGER: one research
-# call (echoed by 20-30 outlets) is deduplicated into a single row. So it renders
-# as a compact, expandable table (one row per forecast) rather than a card stream;
-# the source count IS the signal (how widely the call was picked up).
-def _dedupe_targets(targets):
-    """Collapse target phrasings that mean the same thing so a row never shows a
-    price twice: same normalized value ('$40K'=='$40,000') or differing only by
-    commas/spacing/case ('$3,500'=='$3500'). Keeps the first (headline) phrasing."""
-    seen, out = set(), []
-    for t in targets or []:
-        v = _kndr_target_value(t)
-        k = f"p{v:g}" if v is not None else t.replace(",", "").replace(" ", "").lower()
-        if k and k not in seen:
-            seen.add(k)
-            out.append(t)
-    return out
-
-
-# Flow/size magnitudes (ETF inflows, AUM, market cap, TVL, "$X billion") are NOT
-# price targets; a row whose headline is one of those (e.g. "XRP $4-$8 billion in
-# ETF inflows") is hidden from the price table. Mirrors twitter_digest's keys so
-# this render-time merge is a no-op once the ledger has been re-clustered.
-_KNDR_NONPRICE_RE = re.compile(
-    r"inflow|outflow|aum|tvl|market\s*cap|mcap|\bvolume\b|liquidity|"
-    r"trillion|billion|\bbn\b", re.I)
-_KNDR_PRICE_MULT = {"k": 1e3, "m": 1e6}    # thousand/million can be a price
-_KNDR_SIZE_SUFFIX = {"b", "bn", "t"}       # billion/trillion = cap/flow, not price
-
-
-def _kndr_target_value(t):
-    """Float magnitude of a per-coin price target, or None if it is not a plain
-    price (mirror of twitter_digest._target_value, so the render-time merge is a
-    no-op once the ledger has been re-clustered). The number is read from the
-    START (after an optional '$') so 'Q4 2025' is not a price; flow/size phrases,
-    billion/trillion magnitudes ('$2.7T', '$5bn') and '50x' -> None;
-    '$40k'/'$40,000' -> 40000; '$.5' -> 0.5."""
-    s = (t or "").strip().lower()
-    if not s or _KNDR_NONPRICE_RE.search(s):
-        return None
-    m = re.match(r"\$?\s*(\d[\d,]*(?:\.\d+)?|\.\d+)\s*(bn|[kmbt])?", s)
-    if not m:
-        return None
-    suf = m.group(2)
-    if not suf:
-        # '$150-200k': the magnitude suffix trails the SECOND bound but applies
-        # to both -- without this a $150,000-$200,000 range would read as $150.
-        m2 = re.match(r"\$?\s*[\d.,]+\s*(?:-|–|—|to)\s*\$?\s*[\d.,]+\s*"
-                      r"(bn|[kmbt])\b", s)
-        if m2:
-            suf = m2.group(1)
-    if suf in _KNDR_SIZE_SUFFIX:
-        return None
-    try:
-        v = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-    if suf:
-        v *= _KNDR_PRICE_MULT[suf]
-    elif re.search(r"\dx\b", s):
-        return None
-    return v
-
-
-def _kndr_headline(f):
-    return next((t for t in (f.get("targets") or []) if t and t.strip()), "")
-
-
-def _is_price_forecast(f):
-    """True if ANY of the row's targets is a parseable PRICE -- a mixed legacy
-    row can lead with a flow phrase yet still carry genuine price calls (the
-    6-source XRP row: inflow headline + '$8–$12.50'). Pure flow/size rows
-    (ETF-inflow estimates etc.) stay excluded from the price table."""
-    return any(_kndr_target_value(t) is not None
-               for t in (f.get("targets") or []))
-
-
-def _kndr_identity(f):
-    """Asset + normalized headline price target -- same scheme as twitter_digest's
-    _forecast_identity so legacy split rows ('$40K' vs '$40,000') collapse."""
-    asset = (f.get("asset") or "?").upper()
-    h = _kndr_headline(f)
-    v = _kndr_target_value(h)
-    if v is not None:
-        return f"{asset}|p{v:g}"
-    tok = h.strip().lower().replace(" ", "")[:16]
-    return f"{asset}|{tok}" if tok else f"{asset}|d{(f.get('direction') or 'na')}"
-
-
-def _merge_kndr_rows(forecasts):
-    """Collapse rows that are the same asset+price target (a legacy ledger splits
-    one call across '2030'/'unspecified' timeframes). Reach (source_count) is
-    summed minus observable overlap; the most-reported row supplies the narrative."""
-    by = {}
-    for f in sorted(forecasts, key=lambda r: r.get("source_count") or 0,
-                    reverse=True):
-        k = _kndr_identity(f)
-        d = by.get(k)
-        if d is None:
-            d = dict(f)
-            d["targets"] = list(f.get("targets") or [])
-            by[k] = d
-            continue
-        ids = {s.get("tweet_id") for s in d.get("sources") or []}
-        overlap = sum(1 for s in (f.get("sources") or [])
-                      if s.get("tweet_id") in ids)
-        d["source_count"] = ((d.get("source_count") or 0)
-                             + (f.get("source_count") or 0) - overlap)
-        for t in f.get("targets") or []:
-            if t not in d["targets"]:
-                d["targets"].append(t)
-        if (f.get("last_seen") or "") > (d.get("last_seen") or ""):
-            d["last_seen"] = f.get("last_seen")
-        if f.get("first_seen") and (not d.get("first_seen")
-                                    or f["first_seen"] < d["first_seen"]):
-            d["first_seen"] = f["first_seen"]
-        if d.get("timeframe") in (None, "", "unspecified") \
-                and f.get("timeframe") not in (None, "", "unspecified"):
-            d["timeframe"] = f["timeframe"]
-    return list(by.values())
-
-
-def _kendrick_rows(forecasts, limit=12):
-    """(shown, hidden, flow_hidden): the merged PRICE forecasts the Kendrick
-    tab lists (most-reported first, capped at `limit`), how many more price
-    forecasts the cap hides, and how many flow/size rows were left out."""
-    rows = _merge_kndr_rows(forecasts)
-    price = [f for f in rows if _is_price_forecast(f)]
-    price.sort(key=lambda f: (f.get("source_count") or 0,
-                              f.get("last_seen") or f.get("first_seen") or ""),
-               reverse=True)
-    return price[:limit], max(0, len(price) - limit), len(rows) - len(price)
-
-
-# --- forecast grading: live price and the move still needed, or the verdict --
-# One daily High/Low history per asset serves every row. It starts a year before
-# the earliest deadline the ledger names (2024), so an expired call is graded
-# over its final 12 months.
-KNDR_HISTORY_START = "2023-01-01"
-# Ledger "assets" that are themes or fiat, not a priceable coin.
-_KNDR_NOT_ASSETS = {"RWA", "DEFI", "DEFI ASSETS", "STABLECOIN", "STABLECOINS",
-                    "UNK", "USD", "HKD", "USDC"}
-
-
-def _kndr_symbol(asset):
-    a = (asset or "").strip().upper()
-    if not a or a in _KNDR_NOT_ASSETS or not re.fullmatch(r"[A-Z0-9]+", a):
-        return None
-    return _yf_symbol(a, "crypto")
-
-
-def _kndr_deadline(timeframe):
-    """Dec 31 of the year a timeframe names ('2030', 'end-2025'); None for
-    'unspecified', 'long-term' and relative spans ('3 years')."""
-    m = re.search(r"\b(20\d\d)\b", timeframe or "")
-    return date(int(m.group(1)), 12, 31) if m else None
-
-
-def _kndr_progress(f, target, max_age=PRICE_TTL):
-    """Where a price forecast stands: {"state": "hit", "date"} once the price
-    reached the target (within the deadline's final year, or since the call was
-    first seen), {"state": "missed"} when the deadline passed without it, else
-    {"state": "open", "current", "to_go"} (% move still needed). None when the
-    asset has no Yahoo price."""
-    sym = _kndr_symbol(f.get("asset"))
-    if not sym or not target:
-        return None
-    today = datetime.now(timezone.utc).date()
-    deadline = _kndr_deadline(f.get("timeframe"))
-    start = (f.get("first_seen") or today.isoformat())[:10]
-    if deadline:
-        start = min(start, (deadline - timedelta(days=365)).isoformat())
-    end = min(deadline, today).isoformat() if deadline else today.isoformat()
-    up = (f.get("direction") or "up").lower() != "down"
-    ohlc = get_ohlc(sym, KNDR_HISTORY_START, max_age=max_age)
-    have_path = ohlc is not None and not ohlc.empty
-    if have_path:
-        window = ohlc.loc[start:end]
-        reached = window["High"] >= target if up else window["Low"] <= target
-        if reached.any():
-            return {"state": "hit", "date": window.index[reached.values][0]}
-    if deadline and deadline < today:
-        return {"state": "missed"} if have_path else None
-    cur = get_price(sym)
-    if not cur:
-        return None
-    return {"state": "open", "current": cur, "to_go": (target / cur - 1) * 100}
-
-
-def _fmt_price(v):
-    """Compact price for badges: $84.6K / $2,690 / $2.69 / $0.325."""
-    if v >= 10_000:
-        return f"${v / 1000:,.1f}K"
-    if v >= 100:
-        return f"${v:,.0f}"
-    if v >= 1:
-        return f"${v:,.2f}"
-    return f"${v:.3g}"
-
-
-def _kndr_progress_span(prog):
-    if not prog:
-        return html.Span()
-    if prog["state"] == "hit":
-        txt, color = f"✓ elérve {prog['date']}", C["green"]
-        tip = "ezen a napon érte el az árfolyam a célt"
-    elif prog["state"] == "missed":
-        txt, color = "✗ nem teljesült", C["red"]
-        tip = "a határidő lejárt, az árfolyam nem érte el a célt"
-    else:
-        txt = f"most {_fmt_price(prog['current'])} · {prog['to_go']:+,.0f}%"
-        color, tip = C["dim"], "aktuális ár · a célig hiányzó elmozdulás"
-    return html.Span(txt, title=tip, style={
-        "color": color, "fontSize": "0.72rem", "whiteSpace": "nowrap",
-        "flex": "0 0 auto"})
-
-
-def _kendrick_row(f):
-    sent = (f.get("overall_sentiment") or "neutral").lower()
-    color = _YT_SENTIMENT.get(sent, C["dim"])
-    direction = (f.get("direction") or "").lower()
-    arrow = "▲" if direction == "up" else "▼" if direction == "down" else "→"
-    arrow_color = (C["green"] if direction == "up"
-                   else C["red"] if direction == "down" else C["dim"])
-    asset = f.get("asset") or "?"
-    # Show only targets consistent with the row's own identity: a price-keyed
-    # row hides stray foreign levels a legacy merge baked in ('$150K' on the
-    # $60K bear row); a flow-headlined row shown for its price calls displays
-    # exactly those price targets.
-    tlist = _dedupe_targets(f.get("targets"))
-    hv = _kndr_target_value(_kndr_headline(f))
-    if hv is not None:
-        tlist = [t for t in tlist if _kndr_target_value(t) == hv] or tlist
-    else:
-        tlist = [t for t in tlist if _kndr_target_value(t) is not None] or tlist
-    targets = "  ·  ".join(tlist) or "—"
-    # The row is graded on its headline price (or its first price target when
-    # the headline is a flow phrase).
-    tv = hv if hv is not None else next(
-        (v for v in map(_kndr_target_value, tlist) if v is not None), None)
-    progress = _kndr_progress_span(_kndr_progress(f, tv) if tv else None)
-    tf = f.get("timeframe") or "—"
-    first = (f.get("first_seen") or "")[:10]
-    sources = f.get("sources") or []
-    n = f.get("source_count") or len(sources)
-
-    summary = html.Summary(className="kndr-summary", style={
-        "display": "flex", "alignItems": "center", "gap": "10px",
-        "cursor": "pointer", "listStyle": "none", "padding": "9px 2px"},
-        children=[
-        html.Span("▸", className="caret",
-                  style={"color": C["dim"], "fontSize": "0.7rem",
-                         "flex": "0 0 auto"}),
-        html.Span(asset, style={
-            "background": C["bg"], "color": C["blue"],
-            "border": f"1px solid {C['border']}", "borderRadius": "6px",
-            "padding": "2px 9px", "fontWeight": "bold", "fontFamily": MONO,
-            "fontSize": "0.8rem", "minWidth": "54px", "textAlign": "center",
-            "flex": "0 0 auto"}),
-        html.Span(arrow, style={"color": arrow_color, "fontWeight": "bold",
-                               "flex": "0 0 auto"}),
-        html.Span(targets, className="kndr-targets", style={
-            "color": C["text"], "fontWeight": "bold", "fontSize": "0.82rem",
-            "flex": "1 1 auto", "minWidth": "0", "overflow": "hidden",
-            "textOverflow": "ellipsis", "whiteSpace": "nowrap"}),
-        progress,
-        html.Span(tf, style={"color": C["dim"], "fontSize": "0.74rem",
-                            "whiteSpace": "nowrap", "flex": "0 0 auto"}),
-        html.Span(f"{n} src", title="accounts that reported this call",
-                  style={"background": C["bg"], "color": C["text"],
-                         "border": f"1px solid {C['border']}",
-                         "borderRadius": "10px", "padding": "1px 8px",
-                         "fontSize": "0.68rem", "whiteSpace": "nowrap",
-                         "flex": "0 0 auto"}),
-        html.Span(first, style={"color": C["dim"], "fontSize": "0.68rem",
-                               "whiteSpace": "nowrap", "minWidth": "74px",
-                               "textAlign": "right", "flex": "0 0 auto"}),
-        html.Span(style={"width": "8px", "height": "8px", "borderRadius": "50%",
-                        "background": color, "flex": "0 0 auto"}),
-    ])
-
-    levels = f.get("key_levels") or []
-    themes = f.get("top_themes") or []
-    src_links = []
-    for s in sources[:12]:
-        src_links.append(html.A(f"@{s.get('author')}", href=_safe_href(s.get("url")),
-            target="_blank", rel="noopener noreferrer",
-            style={"color": C["blue"], "textDecoration": "none",
-                   "fontSize": "0.72rem", "marginRight": "12px"}))
-    if n > len(sources[:12]):
-        src_links.append(html.Span(f"+{n - len(sources[:12])} more",
-            style={"color": C["dim"], "fontSize": "0.72rem"}))
-
-    chart_color = _YT_SENTIMENT.get((f.get("chart_trend") or "neutral").lower(),
-                                    C["dim"])
-    body = html.Div(style={"padding": "2px 6px 12px",
-                           "borderTop": f"1px solid {C['border']}"}, children=[
-        html.Div(f.get("summary") or "", style={
-            "color": C["text"], "fontSize": "0.8rem", "marginTop": "8px",
-            "lineHeight": "1.45"}),
-        (html.Div([html.Span("Piaci nézet: ", style={"color": C["dim"],
-            "fontWeight": "bold"}), html.Span(f.get("market_view") or "—")],
-            style={"color": C["text"], "fontSize": "0.76rem", "marginTop": "8px",
-                   "lineHeight": "1.4"}) if f.get("market_view") else html.Span()),
-        (html.Div([html.Span("Chart: ", style={"color": chart_color,
-            "fontWeight": "bold"}), html.Span(f.get("chart_summary") or "")],
-            style={"color": C["text"], "fontSize": "0.74rem", "marginTop": "8px",
-                   "lineHeight": "1.4"})
-         if f.get("has_chart") and f.get("chart_summary") else html.Span()),
-        _tw_images(f.get("media") or []),
-        (html.Div([html.Span("Szintek: ", style={"color": C["dim"],
-            "fontSize": "0.7rem"})] + [_yt_chip(s, C["blue"]) for s in levels],
-            style={"marginTop": "8px"}) if levels else html.Span()),
-        (html.Div([html.Span("Témák: ", style={"color": C["dim"],
-            "fontSize": "0.7rem"})] + [_yt_chip(t) for t in themes],
-            style={"marginTop": "6px"}) if themes else html.Span()),
-        html.Div([html.Span("Források: ", style={"color": C["dim"],
-            "fontSize": "0.7rem"})] + src_links, style={"marginTop": "10px"}),
-    ])
-
-    return html.Details(style={
-        "background": C["card"], "border": f"1px solid {C['border']}",
-        "borderLeft": f"3px solid {color}", "borderRadius": "8px",
-        "padding": "0 12px", "marginTop": "8px"},
-        **{"data-ts": f.get("first_seen") or ""}, children=[summary, body])
-
-
-def kendrick_forecast_section(forecasts, limit=12):
-    """Render the SC / Kendrick forecast ledger as a compact list of expandable
-    rows, one per PRICE forecast. Near-identical calls are collapsed (asset +
-    normalized target), pure flow/size calls (ETF inflows, AUM, market cap) are
-    hidden, and rows are ranked by reach so only the most widely reported calls
-    show. A footer notes anything hidden so the cap is never silent."""
-    if not forecasts:
-        return [html.Div("No Standard Chartered / Kendrick forecasts captured "
-                         "yet.", style={"color": C["dim"], "fontSize": "0.8rem",
-                                        "marginTop": "8px"})]
-    shown, extra, flow_hidden = _kendrick_rows(forecasts, limit)
-    children = [_kendrick_row(f) for f in shown]
-    notes = []
-    if extra:
-        notes.append(f"+{extra} kevésbé jegyzett előrejelzés elrejtve")
-    if flow_hidden:
-        notes.append(f"{flow_hidden} flow/méret-becslés (pl. ETF-beáramlás) kihagyva")
-    if notes:
-        children.append(html.Div(" · ".join(notes), style={
-            "color": C["dim"], "fontSize": "0.7rem", "marginTop": "10px",
-            "textAlign": "center"}))
-    return [html.Div(children)]
 
 
 # --- Joao Wedson level ledger (joao_levels.py) -----------------------------
@@ -2398,9 +2025,8 @@ app.layout = html.Div(
                 "lineHeight": "1.5", "whiteSpace": "pre"}),
         ]),
 
-            # Sub-tabs: the Consensus panel and Geoff Kendrick (a forecast
-            # ledger with no CURRENT VIEW, so no Consensus row). The other
-            # analysis-digest feeds have no tab: their card views are opened by
+            # Sub-tabs: the Consensus panel and Joao szintek. The analysis-digest
+            # feeds have no tab: their card views are opened by
             # clicking the feed's SOURCE name on Consensus (or by their URL
             # hash), which sets this component's value to one no Tab carries.
             html.Div(style={"overflowX": "auto", "marginTop": "8px",
@@ -2415,8 +2041,6 @@ app.layout = html.Div(
                          style={"display": "flex", "flexWrap": "wrap"},
                          children=[
                              dcc.Tab(label="Consensus", value="Consensus",
-                                     style=_TAB_STYLE, selected_style=_TAB_SELECTED),
-                             dcc.Tab(label="Geoff Kendrick", value="GeoffKendrick",
                                      style=_TAB_STYLE, selected_style=_TAB_SELECTED),
                              dcc.Tab(label="Joao szintek", value="JoaoLevels",
                                      style=_TAB_STYLE, selected_style=_TAB_SELECTED),
@@ -2632,26 +2256,6 @@ app.layout = html.Div(
                          **{"data-view": "Truecrypto"}),
             ]),
 
-            # Geoff Kendrick view: X/Twitter TOPIC-SEARCH analysis cards (analysis
-            # only — every account's coverage of Standard Chartered's Geoff
-            # Kendrick crypto research; never traded/mirrored). Multi-author, so
-            # each card shows the poster and the header links to the X search.
-            html.Div(id="kendrick-view", style={"display": "none"}, children=[
-                html.Div(["Twitter Analysis — Geoff Kendrick / Standard Chartered",
-                          html.A("→ search",
-                                 href="https://x.com/search?q=%22Geoff%20Kendrick%22&f=live",
-                                 target="_blank", rel="noopener noreferrer",
-                                 style={"color": C["blue"], "marginLeft": "14px",
-                                        "textTransform": "none",
-                                        "letterSpacing": "normal",
-                                        "textDecoration": "none",
-                                        "fontWeight": "normal",
-                                        "fontSize": "0.8rem"})],
-                         style=_SECTION_H),
-                html.Div(id="kendrick-summaries", style={"marginTop": "4px"},
-                         **{"data-view": "GeoffKendrick"}),
-            ]),
-
             # Joao szintek: his levels / own entries from posts + chart images.
             html.Div(id="joaolevels-view", style={"display": "none"}, children=[
                 html.Div("Joao Wedson — rögzített szintek", style=_SECTION_H),
@@ -2701,7 +2305,7 @@ def refresh_data_version(_n, current):
 # Feed view panels, in the order of the Outputs of the two callbacks below.
 _PANELS = ["BenCowen", "JesseOlson", "KiYoungJu", "JoaoWedson", "DorkChicken",
            "DaanCrypto", "DonAlt", "CowenX", "Glassnode", "Truecrypto",
-           "GeoffKendrick", "MakeItCount", "JoaoLevels"]
+           "MakeItCount", "JoaoLevels"]
 
 
 @app.callback(
@@ -2715,7 +2319,6 @@ _PANELS = ["BenCowen", "JesseOlson", "KiYoungJu", "JoaoWedson", "DorkChicken",
     Output("cowen-x-view", "style"),
     Output("glassnode-view", "style"),
     Output("truecrypto-view", "style"),
-    Output("kendrick-view", "style"),
     Output("makeitcount-view", "style"),
     Output("joaolevels-view", "style"),
     Input("influencer-subtabs", "value"),
@@ -2746,11 +2349,9 @@ _FEED_RENDERERS = {
                                              who="@glassnode")),
     "Truecrypto": (9, lambda: twitter_section(load_truecrypto_summaries(),
                                               who="@Truecrypto")),
-    "GeoffKendrick": (10, lambda: kendrick_forecast_section(
-        load_kendrick_forecasts())),
-    "MakeItCount": (11, lambda: youtube_section(
+    "MakeItCount": (10, lambda: youtube_section(
         load_makeitcount_summaries(), limit=2, empty_label="MakeItCount")),
-    "JoaoLevels": (12, lambda: joao_levels_section(load_joao_levels())),
+    "JoaoLevels": (11, lambda: joao_levels_section(load_joao_levels())),
 }
 assert sorted(i for i, _ in _FEED_RENDERERS.values()) == list(range(len(_PANELS)))
 
@@ -2766,7 +2367,6 @@ assert sorted(i for i, _ in _FEED_RENDERERS.values()) == list(range(len(_PANELS)
     Output("cowen-x-summaries", "children"),
     Output("glassnode-summaries", "children"),
     Output("truecrypto-summaries", "children"),
-    Output("kendrick-summaries", "children"),
     Output("makeitcount-summaries", "children"),
     Output("joaolevels-summaries", "children"),
     Input("data-version", "data"),
@@ -2801,7 +2401,7 @@ def refresh_consensus(_version, account):
 
 
 # Every view the URL hash may name.
-_VIEWS = sorted({"Consensus", "GeoffKendrick", "JoaoLevels",
+_VIEWS = sorted({"Consensus", "JoaoLevels",
                  *(target for *_, target in _CONSENSUS_SOURCES)})
 
 # View <-> URL hash, plus the Consensus SOURCE labels / back link. One callback
@@ -2845,7 +2445,7 @@ app.clientside_callback(
 
 
 # --- background cache warmer -------------------------------------------------
-# yfinance is the dominant cost of the Kendrick and BTC-level views, and Yahoo
+# yfinance is the dominant cost of the BTC-level views, and Yahoo
 # throttles per-IP, so batching cuts request count but NOT wall-clock. The fix
 # is keeping the shared in-memory caches warm OFF the request path: every
 # WARM_INTERVAL_S a pass re-fetches everything the views read that is older
@@ -2864,22 +2464,11 @@ def _warm_all():
     except Exception:
         pass
     try:
-        kendrick, _, _ = _kendrick_rows(load_kendrick_forecasts())
-        kndr_syms = {s for s in map(_kndr_symbol, (f.get("asset") for f in kendrick))
-                     if s}
-    except Exception:
-        kndr_syms = set()
-    try:
         own_syms = {_lv_symbol(r["asset"]) for r in load_joao_levels()
                     if r.get("kind") == "own_entry"}
-        warm_prices(kndr_syms | {"BTC-USD"} | own_syms, max_age=WARM_MAX_AGE)
+        warm_prices({"BTC-USD"} | own_syms, max_age=WARM_MAX_AGE)
     except Exception:
         pass
-    for sym in kndr_syms:
-        try:
-            get_ohlc(sym, KNDR_HISTORY_START, max_age=WARM_MAX_AGE)
-        except Exception:
-            pass
     try:
         get_ohlc("BTC-USD", JOAO_LEVELS_START, max_age=WARM_MAX_AGE)     # Joao szintek chart + grading
     except Exception:

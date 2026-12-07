@@ -4,8 +4,12 @@ Analysis only. Reads what @joao_wedson writes about his OWN long/short
 positions and posts one Telegram message per relevant post to a private channel.
 Nothing is ever traded.
 
+## When it runs
+Daily 09:30 UTC `twitter_digest.py` plus an intraday `--feed joao_wedson --poll` every 3 hours
+(one GetXAPI page, fresh posts only, no current-view refresh). Same pipeline below in both.
+
 ## How it works
-Inside the existing daily `twitter_digest.py` run (no extra X fetch):
+Inside the `twitter_digest.py` run (no extra X fetch):
 
 1. `trade_alerts.extract_events()` - one small dedicated Gemini call per Joao
    post (separate from the shared analysis call on purpose: a long multi-asset
