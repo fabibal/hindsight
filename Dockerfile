@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r requirements-dashboard.txt
 # dashboard is a single module; Dash serves assets/ (the "ÚJ" badge script)
 # itself.
 COPY dashboard.py ./
+COPY auth.py ./
 COPY assets ./assets
 
 ENV PYTHONDONTWRITEBYTECODE=1

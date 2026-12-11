@@ -2484,6 +2484,8 @@ def _warm_loop():
 
 # WSGI entry point for gunicorn (`gunicorn dashboard:server`, docker-compose).
 server = app.server
+import auth  # noqa: E402  (optional login, DASHBOARD_PASSWORD)
+auth.install(server)
 
 _bg_lock = threading.Lock()
 _bg_started = False

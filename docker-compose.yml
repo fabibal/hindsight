@@ -35,6 +35,8 @@ services:
       - PILOT_START_WARMER=1
       # Compose reads this one credential from .env; the app needs only credits.
       - GETXAPI_KEY=${GETXAPI_KEY:-}
+      # Dashboard login password (>= 10 chars), from the host .env; unset = no login.
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
 
     volumes:
       # Bind-mount the host project so data/ is live

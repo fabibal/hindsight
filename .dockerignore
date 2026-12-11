@@ -2,4 +2,5 @@
 !Dockerfile
 !requirements-dashboard.txt
 !dashboard.py
+!auth.py
 !assets
