@@ -29,6 +29,22 @@ def test_pagination_continues_past_seen_pinned_post(monkeypatch):
     assert calls == 2 and {x['id'] for x in raw} == {'1', '2', '3'}
 
 
+def _capped_feed(monkeypatch, ids, seen):
+    feed = tw.Feed(**{**tw.FEEDS['ki_young_ju'].__dict__, 'max_fetch': len(ids)})
+    monkeypatch.setattr(tw, '_getxapi_get_retry',
+                        lambda _: {'tweets': [{'id': i} for i in ids], 'has_more': True, 'next_cursor': 'n'})
+    tw.fetch_posts(feed, seen)
+
+
+def test_cap_warning_only_when_window_misses_newest_known_post(monkeypatch, capsys):
+    _capped_feed(monkeypatch, ['300', '200', '100'], {'150'})       # reached back past 150: normal
+    assert 'fetch cap' not in capsys.readouterr().err
+    _capped_feed(monkeypatch, ['300', '200', '100'], set())         # first seed: nothing to overlap
+    assert 'fetch cap' not in capsys.readouterr().err
+    _capped_feed(monkeypatch, ['300', '200', '160'], {'150'})       # window ends above newest known: gap
+    assert 'fetch cap' in capsys.readouterr().err
+
+
 def test_poll_reads_exactly_one_page(monkeypatch):
     feed = next(iter(tw.FEEDS.values()))
     calls = []

@@ -647,17 +647,27 @@ def generate_current_view(client, channel, summaries):
 
 
 # --- main -----------------------------------------------------------------
-def process(videos, client, channel, save_frames=True):
+def process(videos, client, channel, save_frames=True, gone=None):
     """Analyze each video dict directly from native video; return
-    (records, in_tok, out_tok)."""
+    (records, in_tok, out_tok). Ids of deleted/private videos are appended to `gone`
+    so the caller can drop them from the pending queue."""
     records, total_in, total_out = [], 0, 0
     for v in videos:
         print(f"- {v['video_id']}  {v['title'][:70]}")
         # A scheduled/running live stream can't be analyzed yet (Gemini answers 403
         # every day, which made the whole run exit 1). Not a failure: it stays
         # unseen + pending and is analyzed once the stream has ended.
-        if live_status(v["video_id"]) in ("is_upcoming", "is_live"):
+        status = live_status(v["video_id"])
+        if status in ("is_upcoming", "is_live"):
             print("    [skip] live stream not finished; retried next run")
+            continue
+        # Deleted/private: it never becomes analyzable, and a pending row would be
+        # retried (Gemini 403, run exit 1) every day forever (Jesse hlSmydePp00).
+        # Reversible: if it ever shows up in the RSS again it is re-added.
+        if status == "unavailable":
+            print("    [gone] video deleted/private; dropped from pending")
+            if gone is not None:
+                gone.append(v["video_id"])
             continue
         metadata = None
         if channel.detailed_summary:
@@ -739,7 +749,9 @@ def run_channel(channel, client, args):
 
     print(f"Processing {len(todo)} video(s)"
           + (" [FORCE]" if args.force else "") + ":")
-    records, in_tok, out_tok = process(todo, client, channel, not args.dry_run)
+    gone = []
+    records, in_tok, out_tok = process(todo, client, channel, not args.dry_run, gone)
+    pending.acknowledge(gone)
 
     cost = in_tok / 1_000_000 * INPUT_PER_1M \
         + out_tok / 1_000_000 * OUTPUT_PER_1M

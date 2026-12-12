@@ -10,26 +10,53 @@ VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_FRAMES = 3
 
 
-def live_status(video_id):
-    """yt-dlp live_status ('is_upcoming', 'is_live', 'was_live', 'not_live', ...) or
-    None when it can't be read (the caller then proceeds as before). Needs no formats,
-    so a scheduled stream that has not started still answers 'is_upcoming'."""
-    if not VIDEO_ID_RE.fullmatch(video_id):
-        raise ValueError("Invalid YouTube video ID")
+_GONE_RE = re.compile(r"video unavailable|has been removed|private video|video is private|"
+                      r"account associated with this video has been terminated", re.I)
+
+
+def _ytdlp_probe(video_id, print_field, ignore_no_formats):
     cmd = [sys.executable, "-m", "yt_dlp", "--skip-download", "--no-playlist",
-           "--quiet", "--no-warnings", "--socket-timeout", "15", "--retries", "1",
-           "--ignore-no-formats-error", "--print", "%(live_status)s"]
+           "--quiet", "--no-warnings", "--socket-timeout", "15", "--retries", "1"]
+    if ignore_no_formats:
+        cmd.append("--ignore-no-formats-error")
+    cmd += ["--print", print_field]
     deno = Path.home() / ".deno/bin/deno"
     if deno.is_file():
         cmd += ["--js-runtimes", f"deno:{deno}"]
     cmd.append(f"https://www.youtube.com/watch?v={video_id}")
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+        return subprocess.run(cmd, capture_output=True, timeout=60, check=False)
     except subprocess.TimeoutExpired:
         return None
+
+
+def _is_gone(result):
+    err = (getattr(result, "stderr", b"") or b"").decode("utf-8", "replace")
+    return bool(result.returncode and _GONE_RE.search(err))
+
+
+def live_status(video_id):
+    """yt-dlp live_status ('is_upcoming', 'is_live', 'was_live', 'not_live', ...) or
+    None when it can't be read (the caller then proceeds as before). Needs no formats,
+    so a scheduled stream that has not started still answers 'is_upcoming'.
+    'unavailable' = YouTube says the video is deleted/private (a definitive answer,
+    unlike a timeout or bot check, which stay None). With --ignore-no-formats-error a
+    deleted video exits 0 and prints 'NA', so 'NA' triggers a second probe WITHOUT that
+    flag, whose stderr names the real reason."""
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise ValueError("Invalid YouTube video ID")
+    result = _ytdlp_probe(video_id, "%(live_status)s", True)
+    if result is None:
+        return None
+    if _is_gone(result):
+        return "unavailable"
     if result.returncode:
         return None
-    return result.stdout.decode("utf-8", "replace").strip() or None
+    status = result.stdout.decode("utf-8", "replace").strip()
+    if status in ("", "NA"):
+        probe = _ytdlp_probe(video_id, "%(id)s", False)
+        return "unavailable" if probe is not None and _is_gone(probe) else None
+    return status
 
 
 def inspect_video(video_id):

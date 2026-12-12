@@ -94,6 +94,40 @@ def test_live_status_is_unknown_not_an_error_when_ytdlp_fails(monkeypatch):
     assert video_frames.live_status('hlSmydePp00') == 'is_upcoming'
 
 
+def test_live_status_unavailable_only_for_definitive_gone_errors(monkeypatch):
+    def run(err):
+        return Mock(return_value=SimpleNamespace(returncode=1, stdout=b'', stderr=err))
+    monkeypatch.setattr(video_frames.subprocess, 'run', run(b'ERROR: [youtube] x: Video unavailable'))
+    assert video_frames.live_status('hlSmydePp00') == 'unavailable'
+    monkeypatch.setattr(video_frames.subprocess, 'run', run(b'ERROR: Private video. Sign in'))
+    assert video_frames.live_status('hlSmydePp00') == 'unavailable'
+    monkeypatch.setattr(video_frames.subprocess, 'run', run(b"ERROR: Sign in to confirm you're not a bot"))
+    assert video_frames.live_status('hlSmydePp00') is None
+
+
+def test_live_status_na_with_ignore_flag_is_confirmed_by_second_probe(monkeypatch):
+    # Deleted video: --ignore-no-formats-error exits 0 and prints NA.
+    calls = [SimpleNamespace(returncode=0, stdout=b'NA\n', stderr=b''),
+             SimpleNamespace(returncode=1, stdout=b'', stderr=b'ERROR: [youtube] x: Video unavailable')]
+    monkeypatch.setattr(video_frames.subprocess, 'run', Mock(side_effect=calls))
+    assert video_frames.live_status('hlSmydePp00') == 'unavailable'
+    # NA but the second probe has no gone-error (e.g. transient): stays unknown.
+    calls = [SimpleNamespace(returncode=0, stdout=b'NA\n', stderr=b''),
+             SimpleNamespace(returncode=0, stdout=b'x\n', stderr=b'')]
+    monkeypatch.setattr(video_frames.subprocess, 'run', Mock(side_effect=calls))
+    assert video_frames.live_status('hlSmydePp00') is None
+
+
+def test_deleted_video_is_dropped_without_analysis_or_error(monkeypatch):
+    monkeypatch.setattr(yt, 'live_status', lambda _: 'unavailable')
+    monkeypatch.setattr(yt, 'analyze', Mock(side_effect=AssertionError('analyzed a deleted video')))
+    gone = []
+    records, tin, tout = yt.process([dict(video_id='hlSmydePp00', title='u', published='2026-11-25',
+                                          url='https://www.youtube.com/watch?v=hlSmydePp00')],
+                                    object(), yt.CHANNELS['jesse_olson'], gone=gone)
+    assert records == [] and gone == ['hlSmydePp00'] and yt.LLM_TALLY.errors == 0
+
+
 def test_dry_run_does_not_save_frames(monkeypatch):
     monkeypatch.setattr(yt, 'live_status', lambda _: 'was_live')
     monkeypatch.setattr(yt, 'inspect_video', lambda _: dict(chapters=[], duration=60))

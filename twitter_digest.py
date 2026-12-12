@@ -621,6 +621,27 @@ def _getxapi_get_retry(url):
     raise last
 
 
+def _warn_if_gap(feed, collected, seen_ids, has_more):
+    """Warn only when the capped scan did NOT reach back to the ledger's newest id,
+    i.e. posts between the two may be undiscovered. Hitting the cap while the window
+    still overlaps known posts is the normal bounded scan (it warned on every feed,
+    every run, which buried the real case). Empty `seen_ids` (first seed / --force)
+    has nothing to overlap, so it never warns."""
+    if len(collected) < feed.max_fetch or not has_more:
+        return
+    try:
+        newest_seen = max(int(i) for i in seen_ids)
+        oldest_got = min(int(t["id"]) for t in collected)
+    except (ValueError, TypeError, KeyError):
+        newest_seen = oldest_got = None
+    if newest_seen is None and not seen_ids:
+        return
+    if newest_seen is not None and oldest_got <= newest_seen:
+        return
+    print(f"WARNING: {feed.key}: fetch cap reached before the newest known post; "
+          "undiscovered posts may remain", file=sys.stderr)
+
+
 def fetch_posts(feed, seen_ids, max_pages=None):
     """Cursor-paginate the GetXAPI posts-only endpoint for the feed's account.
     Scans the full bounded overlap window, including pages containing known IDs
@@ -650,8 +671,7 @@ def fetch_posts(feed, seen_ids, max_pages=None):
         if not cursor or cursor in cursors:
             break
         cursors.add(cursor)
-    if len(collected) >= feed.max_fetch and data.get("has_more"):
-        print(f"WARNING: {feed.key}: fetch cap reached; older undiscovered posts may remain", file=sys.stderr)
+    _warn_if_gap(feed, collected, seen_ids, data.get("has_more"))
     return collected, calls
 
 
@@ -695,8 +715,7 @@ def fetch_search(feed, seen_ids):
         if not cursor or cursor in cursors:
             break
         cursors.add(cursor)
-    if len(collected) >= feed.max_fetch and data.get("has_more"):
-        print(f"WARNING: {feed.key}: fetch cap reached; older undiscovered posts may remain", file=sys.stderr)
+    _warn_if_gap(feed, collected, seen_ids, data.get("has_more"))
     return collected, calls
 
 
