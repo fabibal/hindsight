@@ -56,6 +56,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(ww, "STATE_PATH", str(tmp_path / "state.json"))
     monkeypatch.setattr(ww, "FILLS_PATH", str(tmp_path / "fills.jsonl"))
     monkeypatch.setattr(ww, "METRICS_PATH", str(tmp_path / "wallet_watch.prom"))
+    monkeypatch.setattr(ww, "SNAPSHOT_PATH", str(tmp_path / "snapshot.json"))
     monkeypatch.setattr(tg, "SHARED_ENV", str(tmp_path / "no-such-env"))
     for key in (tg.TOKEN_KEY, tg.CHAT_KEY, tg.ENABLED_KEY):
         monkeypatch.delenv(key, raising=False)
@@ -310,3 +311,25 @@ def test_fill_log_backfills_once_then_appends_without_duplicates():
     poll(ex, at(12, 6))
     assert tids() == [1, 2]
     assert oct(os.stat(ww.FILLS_PATH).st_mode & 0o777) == "0o600"
+
+
+def test_snapshot_has_no_identifiers_and_refreshes_on_a_new_fill_or_after_ten_minutes():
+    ex = Exchange()
+    first = ex.fill("BTC", "B", 1, 100, 0, at(11))
+    first.update(hash="0xdeadbeef", oid=77)
+    ex.hold("BTC", 1)
+    started(ex)
+    read = lambda: json.loads(open(ww.SNAPSHOT_PATH).read())
+    raw = open(ww.SNAPSHOT_PATH).read()
+    assert ADDR not in raw and "0xdeadbeef" not in raw and '"oid"' not in raw and '"tid"' not in raw
+    assert read()["positions"][0]["coin"] == "BTC" and read()["account_value"] == 1000.0
+    assert read()["trades"][0]["usd"] == 100.0
+    stamp = read()["at"]
+    ww.run(info=ex, send=lambda _: None, now_ms=stamp + 120_000)
+    assert read()["at"] == stamp                                   # quiet and recent: untouched
+    ww.run(info=ex, send=lambda _: None, now_ms=stamp + ww.SNAPSHOT_MS)
+    assert read()["at"] == stamp + ww.SNAPSHOT_MS
+    ex.fill("BTC", "A", 1, 110, 1, at(13), pnl=10)
+    ex.positions.clear()
+    ww.run(info=ex, send=lambda _: None, now_ms=stamp + ww.SNAPSHOT_MS + 120_000)
+    assert read()["positions"] == [] and read()["trades"][0]["pnl"] == 10.0

@@ -18,7 +18,7 @@ def test_non_trading_tabs_do_not_warm_prices(monkeypatch, tab):
     def forbidden(*args, **kwargs):
         raise AssertionError('Irrelevant tab requested price data')
     monkeypatch.setattr(dash, 'warm_prices', forbidden)
-    assert len(dash.refresh_influencers(0, tab)) == 12
+    assert len(dash.refresh_influencers(0, tab)) == 13
 
 
 def test_intraday_close_expires_instead_of_being_cached_forever(monkeypatch):
@@ -46,10 +46,10 @@ def test_retired_feature_absent_and_remaining_tabs_switch():
             assert 'reddit' not in client.get(url).get_data(as_text=True).lower()
     tabs = ['BenCowen', 'JesseOlson',
             'KiYoungJu', 'JoaoWedson', 'DorkChicken', 'DaanCrypto', 'DonAlt',
-            'CowenX', 'Glassnode', 'Truecrypto', 'MakeItCount', 'JoaoLevels']
+            'CowenX', 'Glassnode', 'Truecrypto', 'MakeItCount', 'JoaoLevels', 'JoaoWallet']
     for tab in tabs:
         result = dash.switch_influencer_subtab(tab)
-        assert len(result) == 12
+        assert len(result) == 13
         assert sum(style['display'] == 'block' for style in result) == 1
     assert all(style['display'] == 'none'
                for style in dash.switch_influencer_subtab('Consensus'))
@@ -261,3 +261,15 @@ def test_joao_levels_section_renders_own_positions_and_hides_noise():
     assert "2,500" not in text and "ETH" not in text.split("BTC szintek")[1]   # only BTC levels listed
     assert "77,000–79,000" in text
     assert dash.joao_levels_section([])[0].children.startswith("Még nincs")
+
+
+def test_wallet_tab_is_hidden_without_the_login(tmp_path, monkeypatch):
+    snapshot = tmp_path / 'wallet_snapshot.json'
+    snapshot.write_text(dash.json.dumps({'at': 0, 'account_value': 1.0, 'total_pnl': 0.0, 'trades': [],
+        'positions': [{'coin': 'TESTCOIN', 'side': 'short', 'leverage': 3, 'margin': 'cross', 'value': 1.0,
+                       'entry': 1.0, 'mid': 1.0, 'upnl': 0.0, 'liq': None}]}))
+    monkeypatch.setattr(dash, 'WALLET_SNAPSHOT_FILE', str(snapshot))
+    monkeypatch.delenv('DASHBOARD_PASSWORD', raising=False)
+    assert 'TESTCOIN' not in str(dash.wallet_section())
+    monkeypatch.setenv('DASHBOARD_PASSWORD', 'x')
+    assert 'TESTCOIN' in str(dash.wallet_section())

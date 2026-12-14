@@ -565,6 +565,13 @@ app.index_string = """<!DOCTYPE html>
         .cons-row > .cons-basis { grid-area: basis; }
         .cons-row > .cons-stance { grid-area: stance; margin-top: 6px; }
         .cons-charts { grid-template-columns: minmax(0, 1fr) !important; }
+        /* wallet tables: each row wraps, every cell carries its own label */
+        .w-table, .w-table tbody { display: block; width: 100%; }
+        .w-table thead { display: none; }
+        .w-table tr { display: flex; flex-wrap: wrap; padding: 6px 0;
+                      border-top: 1px solid #30363d; }
+        .w-table td { border-top: none !important; padding: 1px 12px 1px 0 !important; }
+        .w-table td[data-label]::before { content: attr(data-label) ": "; color: #8b949e; }
         /* phones: hide low-priority columns (marked .col-sm-hide), tighten
            cell padding, and stop headers wrapping ("TRADE DATE") so the key
            columns (ticker/return/current) fit a 390px screen without h-scroll.
@@ -1449,6 +1456,93 @@ def joao_levels_section(rows):
     return [html.Div(children)]
 
 
+# --- Joao wallet (wallet_watch.py snapshot) ---------------------------------
+# On-chain account data, so only shown when the login is on. The snapshot holds
+# no address, tx hash or order id; keep it that way.
+WALLET_SNAPSHOT_FILE = os.path.join(DATA_DIR, "wallet_snapshot.json")
+WALLET_STALE_S = 1800
+
+
+def _w_num(value):
+    if value is None:
+        return "–"
+    value = float(value)
+    if abs(value) >= 1000:
+        return f"{value:,.0f}".replace(",", " ")
+    return f"{value:.2f}" if abs(value) >= 1 else f"{value:.5g}"
+
+
+def _w_when(ms):
+    return _local_stamp(datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat())
+
+
+def _w_pnl(value):
+    color = C["green"] if value > 0 else C["red"] if value < 0 else C["dim"]
+    return html.Span(f"{value:+,.0f}".replace(",", " "), style={"color": color})
+
+
+def _w_table(head, rows):
+    """The first two cells (coin/time, side) need no label when restacked on a phone."""
+    cell = {"padding": "5px 10px", "borderTop": f"1px solid {C['border']}", "whiteSpace": "nowrap"}
+    return html.Div(style={"overflowX": "auto", "marginTop": "4px"}, children=html.Table(
+        className="w-table",
+        style={"borderCollapse": "collapse", "fontFamily": MONO, "fontSize": "0.76rem"}, children=[
+            html.Thead(html.Tr([html.Th(h, style={**cell, "color": C["dim"], "textAlign": "left",
+                                                  "fontWeight": "normal", "borderTop": "none"})
+                                for h in head])),
+            html.Tbody([html.Tr([html.Td(c, style=cell, **({"data-label": head[i]} if i > 1 else {}))
+                                 for i, c in enumerate(row)], **{"data-ts": ts})
+                        for ts, row in rows])]))
+
+
+def wallet_section():
+    def note(text, color=C["dim"]):
+        return html.Div(text, style={"color": color, "fontSize": "0.72rem", "marginTop": "6px"})
+
+    if not os.environ.get("DASHBOARD_PASSWORD"):
+        return [note("Rejtve: a dashboard jelszavas védelme nincs bekapcsolva.")]
+    try:
+        with open(WALLET_SNAPSHOT_FILE) as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        data = None
+    if not data:
+        return [note("Még nincs wallet adat.")]
+    side = lambda text: html.Span(text, style={"color": C["green"] if "long" in text.lower()
+                                               else C["red"] if "short" in text.lower() else C["text"]})
+    age = time.time() - data["at"] / 1000
+    out = [note(f"Hyperliquid blockchain adat · frissítve {_w_when(data['at'])} (10 percenként és új kötésnél)"
+                + (" · ELAVULT" if age > WALLET_STALE_S else ""),
+                C["red"] if age > WALLET_STALE_S else C["dim"]),
+           html.Div(style={"display": "flex", "flexWrap": "wrap", "gap": "24px", "marginTop": "8px",
+                           "fontSize": "0.85rem"}, children=[
+               html.Span(["Számlaérték: ", html.B(f"{_w_num(data['account_value'])} USD")]),
+               html.Span(["Összes eredmény: ", html.B(_w_pnl(data["total_pnl"])), " USD"]),
+               html.Span(["Nyitott, nem realizált: ",
+                          html.B(_w_pnl(sum(p["upnl"] for p in data["positions"]))), " USD"])])]
+    out.append(html.Div("Nyitott pozíciók", style={**_SECTION_H, "marginTop": "16px", "fontSize": "0.85rem"}))
+    if data["positions"]:
+        out.append(_w_table(
+            ["Eszköz", "Irány", "Méret (USD)", "Belépő", "Ár", "Nem real. (USD)", "Likvidáció"],
+            [("", [html.B(p["coin"]),
+                   side(p["side"].upper() + (f" {p['leverage']}x {p['margin']}" if p["leverage"] else "")),
+                   _w_num(p["value"]), _w_num(p["entry"]), _w_num(p["mid"]), _w_pnl(p["upnl"]),
+                   _w_num(p["liq"]) + (f" ({(p['liq'] / p['mid'] - 1) * 100:+.1f}%)"
+                                       if p["liq"] and p["mid"] else "")])
+             for p in data["positions"]]))
+    else:
+        out.append(note("Nincs nyitott pozíció."))
+    out.append(html.Div("Utolsó kötések", style={**_SECTION_H, "marginTop": "16px", "fontSize": "0.85rem"}))
+    out.append(_w_table(
+        ["Időpont", "Eszköz", "Művelet", "Méret (USD)", "Ár", "Realizált (USD)"],
+        [(datetime.fromtimestamp(t["time"] / 1000, timezone.utc).isoformat(),
+          [_w_when(t["time"]), html.B(t["coin"]), side(t["dir"]), _w_num(t["usd"]), _w_num(t["px"]),
+           _w_pnl(t["pnl"]) if t["pnl"] else "–"])
+         for t in data["trades"]]))
+    out.append(note("Csak ezt az egy Hyperliquid számlát látja. A realizált eredmény díj nélkül értendő."))
+    return out
+
+
 # --- Consensus: cross-feed CURRENT VIEW summary ----------------------------
 # One row per analysis-only digest feed that produces a rolling CURRENT VIEW
 # (twitter_digest.py / youtube_monitor.py), so "who is bearish right now" is one
@@ -2045,6 +2139,8 @@ app.layout = html.Div(
                                      style=_TAB_STYLE, selected_style=_TAB_SELECTED),
                              dcc.Tab(label="Joao szintek", value="JoaoLevels",
                                      style=_TAB_STYLE, selected_style=_TAB_SELECTED),
+                             dcc.Tab(label="Joao wallet", value="JoaoWallet",
+                                     style=_TAB_STYLE, selected_style=_TAB_SELECTED),
                          ])),
         ]),   # end sticky-head
 
@@ -2264,6 +2360,13 @@ app.layout = html.Div(
                          **{"data-view": "JoaoLevels"}),
             ]),
 
+            # Joao wallet: his Hyperliquid account as the chain shows it.
+            html.Div(id="joaowallet-view", style={"display": "none"}, children=[
+                html.Div("Joao Wedson — wallet", style=_SECTION_H),
+                html.Div(id="joaowallet-summaries", style={"marginTop": "4px"},
+                         **{"data-view": "JoaoWallet"}),
+            ]),
+
 
     ],
 )
@@ -2306,7 +2409,7 @@ def refresh_data_version(_n, current):
 # Feed view panels, in the order of the Outputs of the two callbacks below.
 _PANELS = ["BenCowen", "JesseOlson", "KiYoungJu", "JoaoWedson", "DorkChicken",
            "DaanCrypto", "DonAlt", "CowenX", "Glassnode", "Truecrypto",
-           "MakeItCount", "JoaoLevels"]
+           "MakeItCount", "JoaoLevels", "JoaoWallet"]
 
 
 @app.callback(
@@ -2322,6 +2425,7 @@ _PANELS = ["BenCowen", "JesseOlson", "KiYoungJu", "JoaoWedson", "DorkChicken",
     Output("truecrypto-view", "style"),
     Output("makeitcount-view", "style"),
     Output("joaolevels-view", "style"),
+    Output("joaowallet-view", "style"),
     Input("influencer-subtabs", "value"),
 )
 def switch_influencer_subtab(account):
@@ -2353,6 +2457,7 @@ _FEED_RENDERERS = {
     "MakeItCount": (10, lambda: youtube_section(
         load_makeitcount_summaries(), limit=2, empty_label="MakeItCount")),
     "JoaoLevels": (11, lambda: joao_levels_section(load_joao_levels())),
+    "JoaoWallet": (12, wallet_section),
 }
 assert sorted(i for i, _ in _FEED_RENDERERS.values()) == list(range(len(_PANELS)))
 
@@ -2370,6 +2475,7 @@ assert sorted(i for i, _ in _FEED_RENDERERS.values()) == list(range(len(_PANELS)
     Output("truecrypto-summaries", "children"),
     Output("makeitcount-summaries", "children"),
     Output("joaolevels-summaries", "children"),
+    Output("joaowallet-summaries", "children"),
     Input("data-version", "data"),
     Input("influencer-subtabs", "value"),
 )
@@ -2402,7 +2508,7 @@ def refresh_consensus(_version, account):
 
 
 # Every view the URL hash may name.
-_VIEWS = sorted({"Consensus", "JoaoLevels",
+_VIEWS = sorted({"Consensus", "JoaoLevels", "JoaoWallet",
                  *(target for *_, target in _CONSENSUS_SOURCES)})
 
 # View <-> URL hash, plus the Consensus SOURCE labels / back link. One callback

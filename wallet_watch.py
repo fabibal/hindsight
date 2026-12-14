@@ -28,6 +28,10 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "wallet_watch.json")
 STATE_PATH = os.path.join(DATA_DIR, "wallet_watch_state.json")
 FILLS_PATH = os.path.join(DATA_DIR, "wallet_fills.jsonl")   # append-only fill log, one raw fill per line
+# What the dashboard (behind its login) shows. Never the address, a tx hash or an order id.
+SNAPSHOT_PATH = os.path.join(DATA_DIR, "wallet_snapshot.json")
+SNAPSHOT_MS = 600_000             # refresh this often, and at once on a new fill
+SNAPSHOT_TRADES = 30
 API = "https://api.hyperliquid.xyz/info"
 # node-exporter textfile, read by Prometheus/Grafana
 METRICS_PATH = os.path.expanduser("~/monitoring/textfile_collector/wallet_watch.prom")
@@ -388,6 +392,55 @@ def flush(state, send, save):
     return True
 
 
+def recent_trades(limit=SNAPSHOT_TRADES):
+    """Newest first from the fill log: one row per coin, direction and UTC minute."""
+    rows = {}
+    with open(FILLS_PATH) as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            fill = json.loads(line)
+            if _spot(fill["coin"]):
+                continue
+            row = rows.setdefault((fill["time"] // 60_000, fill["coin"], fill["dir"]),
+                                  {"time": fill["time"], "coin": fill["coin"], "dir": fill["dir"],
+                                   "size": 0.0, "usd": 0.0, "pnl": 0.0})
+            size = float(fill["sz"])
+            row["size"] += size
+            row["usd"] += size * float(fill["px"])
+            row["pnl"] += float(fill.get("closedPnl") or 0)
+    return [{"time": r["time"], "coin": r["coin"], "dir": r["dir"], "px": r["usd"] / r["size"],
+             "usd": r["usd"], "pnl": r["pnl"]}
+            for r in sorted(rows.values(), key=lambda r: -r["time"])[:limit]]
+
+
+def write_snapshot(config, state, info, now_ms, *, force):
+    """Open positions, account totals and recent trades for the dashboard. Never fails a poll."""
+    try:
+        if (not force and os.path.exists(SNAPSHOT_PATH)
+                and now_ms - load_ledger(SNAPSHOT_PATH, {}, records=False).get("at", 0) < SNAPSHOT_MS):
+            return
+        address = config["address"]
+        dexes = {"", "xyz"} | {dex_of(c) for c in state["positions"]}
+        snap, mids = snapshot(info, address, dexes), mid_prices(info, dexes)
+        history = dict(info({"type": "portfolio", "user": address}))["allTime"]
+        positions = [{"coin": coin, "side": _side(float(p["szi"])),
+                      "leverage": (p.get("leverage") or {}).get("value"),
+                      "margin": (p.get("leverage") or {}).get("type"),
+                      "value": float(p["positionValue"]), "entry": float(p["entryPx"]),
+                      "mid": mids.get(coin), "upnl": float(p["unrealizedPnl"]),
+                      "liq": float(p["liquidationPx"]) if p.get("liquidationPx") else None}
+                     for coin, p in snap.items()]
+        write_json_atomic(SNAPSHOT_PATH, {
+            "at": now_ms, "label": config.get("label") or "wallet",
+            "account_value": float(history["accountValueHistory"][-1][1]),
+            "total_pnl": float(history["pnlHistory"][-1][1]),
+            "positions": sorted(positions, key=lambda p: -p["value"]),
+            "trades": recent_trades()})
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        print(f"[wallet] snapshot not written: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
 def write_metrics(state, now_ms):
     """Health numbers for Grafana. No address and no positions. Never fails a poll."""
     values = (("wallet_watch_last_success_timestamp_seconds", "Last poll that read the exchange",
@@ -460,6 +513,7 @@ def run(*, dry_run=False, info=hl_info, send=None, now_ms=None):
             return 0 if flush(state, send, save) else 1
         finally:
             write_metrics(state, now_ms)          # after sending: the outbox count is what is left
+            write_snapshot(config, state, info, now_ms, force=bool(new))
 
 
 def report():
