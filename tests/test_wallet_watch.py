@@ -19,6 +19,7 @@ def at(hour, minute=0, day=7):
 class Exchange:
     def __init__(self):
         self.fills, self.positions, self.mids, self.calls = [], {}, {"BTC": 100.0, "ETH": 10.0}, []
+        self.orders = []
         self._tid = 0
 
     def fill(self, coin, side, size, px, start, when, pnl=0, liquidated=False):
@@ -43,6 +44,8 @@ class Exchange:
         if kind == "clearinghouseState":
             rows = [p for c, p in self.positions.items() if ww.dex_of(c) == body.get("dex", "")]
             return {"assetPositions": [{"position": p} for p in rows]}
+        if kind == "frontendOpenOrders":
+            return [o for o in self.orders if ww.dex_of(o["coin"]) == body.get("dex", "")]
         if kind == "allMids":
             return {k: str(v) for k, v in self.mids.items() if ww.dex_of(k) == body.get("dex", "")}
         return [["allTime", {"accountValueHistory": [[0, "1000"]], "pnlHistory": [[0, "25"]]}]]
@@ -68,7 +71,7 @@ def state():
 
 
 def started(exchange, now=at(12)):
-    """Baseline run; today's summary check is then already out of the way."""
+    """Baseline run."""
     sent = []
     assert ww.run(info=exchange, send=sent.append, now_ms=now) == 0
     return sent
@@ -164,61 +167,24 @@ def test_hip3_coin_uses_its_own_dex():
     assert "ÚJ xyz:NVDA SHORT 20x" in sent[0]
 
 
-def test_quiet_poll_only_reads_fills():
+def test_quiet_poll_only_reads_orders_and_fills():
     ex = Exchange()
     started(ex)
     ex.calls.clear()
-    assert poll(ex, at(12, 2)) == [] and ex.calls == ["userFillsByTime"]
+    assert poll(ex, at(12, 2)) == []
+    assert ex.calls == ["frontendOpenOrders", "frontendOpenOrders", "userFillsByTime"]
 
 
-def test_summary_only_the_morning_after_a_change():
+def test_no_daily_summary():
     ex = Exchange()
-    assert started(ex, now=at(6, 59)) == []
-    assert poll(ex, at(7, 0)) == []                               # nothing changed
-    ex.fill("BTC", "B", 1, 100, 0, at(7, 10))
-    ex.hold("BTC", 1)
-    alert = poll(ex, at(7, 12))
-    assert len(alert) == 1 and "változás a pozíciókban" not in alert[0]   # today's check is over
-    assert poll(ex, at(6, 0, day=8)) == []
-    summary = poll(ex, at(7, 0, day=8))
-    assert len(summary) == 1 and "változás a pozíciókban" in summary[0]
-    assert "• ÚJ: BTC long" in summary[0] and "csak akkor jön" in summary[0]
-    assert poll(ex, at(7, 2, day=8)) == []
-    assert poll(ex, at(7, 0, day=9)) == []                        # held, but unchanged
-
-
-def test_summary_lists_small_changes_and_closes_but_ignores_spot():
-    ex = Exchange()
-    ex.fill("BTC", "B", 10, 100, 0, at(5))
-    ex.fill("ETH", "B", 1, 10, 0, at(5, 1))
-    ex.hold("BTC", 10)
-    assert started(ex) == []
-    ex.fill("PURR/USDC", "B", 5, 1, 0, at(13))
-    assert poll(ex, at(7, 0, day=8)) == []
-    ex.fill("BTC", "B", 1, 100, 10, at(9, 0, day=8))              # +10%: below the alert step
-    ex.fill("ETH", "A", 1, 12, 1, at(9, 1, day=8), pnl=2)
-    ex.hold("BTC", 11)
-    poll(ex, at(9, 2, day=8))
-    text = poll(ex, at(7, 0, day=9))[0]
-    assert "BTC long bővítve (+10.0%): 1 000 -> 1 100 USD" in text
-    assert "ZÁRVA: ETH long, realizált +2.00 USD" in text and "Zárások: 1" in text
-    assert state()["closed"] == [] and state()["changed"] is False
-
-
-def test_state_from_before_the_change_rule_stays_quiet():
-    ex = Exchange()
-    ex.fill("BTC", "B", 1, 100, 0, at(5))
     started(ex)
-    old = state()
-    del old["changed"], old["summary_positions"]
-    old["closed"] = [{"coin": "ETH", "side": "long", "time": at(4), "realized": 1.0, "liquidated": False}]
-    with open(ww.STATE_PATH, "w") as handle:
-        json.dump(old, handle)
+    ex.fill("BTC", "B", 1, 100, 0, at(12, 1))
+    ex.hold("BTC", 1)
+    assert len(poll(ex, at(12, 2))) == 1
     assert poll(ex, at(7, 0, day=8)) == []
-    assert state()["closed"] == [] and state()["summary_positions"] == {"BTC": 1.0}
 
 
-def test_api_failure_keeps_the_cursor_and_is_counted():
+def test_api_failure_keeps_the_cursor():
     ex = Exchange()
     started(ex)
     before = state()
@@ -228,7 +194,7 @@ def test_api_failure_keeps_the_cursor_and_is_counted():
 
     assert ww.run(info=broken, send=lambda _: None, now_ms=at(12, 2)) == 1
     after = state()
-    assert after["failures"] == 1 and after["cursor"] == before["cursor"]
+    assert after["cursor"] == before["cursor"]
     assert after["positions"] == before["positions"]
 
 
@@ -333,3 +299,42 @@ def test_snapshot_has_no_identifiers_and_refreshes_on_a_new_fill_or_after_ten_mi
     ex.positions.clear()
     ww.run(info=ex, send=lambda _: None, now_ms=stamp + ww.SNAPSHOT_MS + 120_000)
     assert read()["positions"] == [] and read()["trades"][0]["pnl"] == 10.0
+
+
+def test_snapshot_lists_stop_and_take_profit_orders():
+    ex = Exchange()
+    ex.hold("BTC", 2)
+    order = lambda kind, px, **extra: {"coin": "BTC", "orderType": kind, "triggerPx": str(px), "sz": "2",
+                                       "isTrigger": True, "reduceOnly": True, **extra}
+    ex.orders = [order("Stop Market", 90), order("Take Profit Limit", 130, sz="0.0"),
+                 order("Limit", 80, isTrigger=False), order("Stop Market", 140, reduceOnly=False)]
+    ex.fill("BTC", "B", 2, 100, 0, at(11))
+    started(ex)
+    with open(ww.SNAPSHOT_PATH) as handle:
+        position = json.load(handle)["positions"][0]
+    assert position["sl"] == [{"px": 90.0, "size": 2.0}] and position["tp"] == [{"px": 130.0, "size": 0.0}]
+    assert position["size"] == 2.0
+
+
+def test_stop_and_take_profit_changes_are_alerted():
+    ex = Exchange()
+    ex.fill("BTC", "B", 2, 100, 0, at(11))
+    ex.hold("BTC", 2)
+    order = lambda kind, px: {"coin": "BTC", "orderType": kind, "triggerPx": str(px), "sz": "2",
+                              "isTrigger": True, "reduceOnly": True}
+    ex.orders = [order("Stop Market", 90)]
+    assert started(ex) == [] and poll(ex, at(12, 2)) == []            # existing stop = baseline
+    ex.orders = [order("Stop Market", 95), order("Take Profit Market", 130)]
+    sent = poll(ex, at(12, 4))
+    assert "BTC LONG stop loss: 90.00 -> 95.00" in sent[0] or "BTC LONG stop loss: 90 -> 95" in sent[0]
+    assert "BTC LONG take profit: új: 130" in sent[0]
+    with open(ww.SNAPSHOT_PATH) as handle:
+        assert json.load(handle)["at"] == at(12, 4)                   # dashboard updated at once
+    ex.orders = [order("Take Profit Market", 130)]
+    assert "BTC LONG stop loss: törölve (volt: 95" in poll(ex, at(12, 6))[0]
+    ex.fill("BTC", "A", 2, 130, 2, at(12, 7), pnl=60)                 # closed: its orders go with it
+    ex.positions.clear()
+    ex.orders = []
+    closed = poll(ex, at(12, 8))[0]
+    assert "ZÁRVA: BTC LONG" in closed and "take profit" not in closed
+    assert state()["levels"] == {}

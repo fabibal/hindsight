@@ -17,7 +17,7 @@ def report(n, title="Title"):
 def reader(*outlooks):
     by_id = {f"r{n}": o for n, o in enumerate(outlooks, 1)}
     return lambda r: None if by_id[r["id"]] is None else {
-        "outlook": by_id[r["id"]], "summary_hu": "Összegzés.", "quote": ""}
+        "outlook": by_id[r["id"]], "title_hu": f"Cím {r['id']}", "summary_hu": "Összegzés."}
 
 
 def run(reports, state, analyze_one, send=None):
@@ -29,7 +29,8 @@ def run(reports, state, analyze_one, send=None):
 def test_first_run_sends_only_the_newest_but_learns_the_direction():
     state = {}
     sent, failures = run([report(1), report(2), report(3)], state, reader("bullish", "bearish", "neutral"))
-    assert failures == 0 and len(sent) == 1 and "Title 3" in sent[0]
+    assert failures == 0 and len(sent) == 1 and "Cím r3" in sent[0]
+    assert "Title" not in sent[0] and "http" not in sent[0]
     assert "IRÁNYVÁLTÁS" not in sent[0]
     assert state["direction"] == "bearish" and state["seen"] == ["r1", "r2", "r3"]
 
@@ -40,7 +41,7 @@ def test_flip_is_flagged_and_neutral_keeps_the_direction():
     sent, _ = run([report(1), report(2), report(3)], state, reader("bearish", "no_call", "bullish"))
     assert len(sent) == 2
     assert "IRÁNYVÁLTÁS" not in sent[0]
-    assert "IRÁNYVÁLTÁS: BEARISH → BULLISH" in sent[1]
+    assert "IRÁNYVÁLTÁS: CSÖKKENŐ → EMELKEDŐ" in sent[1]
     sent, _ = run([report(3)], state, reader("bearish", "no_call", "bullish"))
     assert sent == []
 
@@ -110,24 +111,6 @@ def test_fetch_raises_on_tool_error_and_empty_answer():
         cq.fetch_research("k", opener=server("application/json", "rate limited", is_error=True))
     with pytest.raises(cq.FetchError):
         cq.fetch_research("k", opener=server("application/json", json.dumps({"success": False})))
-
-
-class Model:
-    def __init__(self, quote):
-        self.text = json.dumps({"outlook": "bearish", "summary_hu": "Gyenge a kereslet.", "quote": quote})
-        self.models = self
-
-    def generate_content(self, **kwargs):
-        usage = type("U", (), {"prompt_token_count": 10, "candidates_token_count": 5,
-                               "thoughts_token_count": 0, "tool_use_prompt_token_count": 0})()
-        return type("R", (), {"text": self.text, "usage_metadata": usage})()
-
-
-def test_only_a_quote_found_in_the_report_is_kept():
-    kept, i, o = cq.analyze(Model("Demand is weak now."), report(1))
-    assert kept["quote"] == "Demand is weak now." and (i, o) == (10, 5)
-    dropped, _, _ = cq.analyze(Model("Demand will collapse."), report(1))
-    assert dropped["quote"] == ""
 
 
 def test_missing_key_fails_without_touching_the_network(monkeypatch, capsys):

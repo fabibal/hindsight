@@ -1495,6 +1495,19 @@ def _w_table(head, rows):
                         for ts, row in rows])]))
 
 
+def _w_levels(position, key):
+    """Stop-loss / take-profit trigger prices; a share is shown only for a partial order."""
+    parts = []
+    for order in position.get(key, []):
+        text = _w_num(order["px"])
+        if position["mid"]:
+            text += f" ({(order['px'] / position['mid'] - 1) * 100:+.1f}%)"
+        if 0 < order["size"] < position["size"] * 0.999:
+            text += f" · {order['size'] / position['size'] * 100:.0f}%"
+        parts.append(text)
+    return ", ".join(parts) or "–"
+
+
 def wallet_section():
     def note(text, color=C["dim"]):
         return html.Div(text, style={"color": color, "fontSize": "0.72rem", "marginTop": "6px"})
@@ -1523,12 +1536,14 @@ def wallet_section():
     out.append(html.Div("Nyitott pozíciók", style={**_SECTION_H, "marginTop": "16px", "fontSize": "0.85rem"}))
     if data["positions"]:
         out.append(_w_table(
-            ["Eszköz", "Irány", "Méret (USD)", "Belépő", "Ár", "Nem real. (USD)", "Likvidáció"],
+            ["Eszköz", "Irány", "Méret (USD)", "Belépő", "Ár", "Nem real. (USD)", "Likvidáció",
+             "Stop loss", "Take profit"],
             [("", [html.B(p["coin"]),
                    side(p["side"].upper() + (f" {p['leverage']}x {p['margin']}" if p["leverage"] else "")),
                    _w_num(p["value"]), _w_num(p["entry"]), _w_num(p["mid"]), _w_pnl(p["upnl"]),
                    _w_num(p["liq"]) + (f" ({(p['liq'] / p['mid'] - 1) * 100:+.1f}%)"
-                                       if p["liq"] and p["mid"] else "")])
+                                       if p["liq"] and p["mid"] else ""),
+                   _w_levels(p, "sl"), _w_levels(p, "tp")])
              for p in data["positions"]]))
     else:
         out.append(note("Nincs nyitott pozíció."))

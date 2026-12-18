@@ -325,6 +325,7 @@ class Channel:
     drop_shorts_dupes: bool = False
     detailed_summary: bool = False
     recent_uploads: int = None     # restrict automatic discovery and current view
+    skip_title: str = None         # never analyze uploads whose title contains this
 
     @property
     def rss_url(self):
@@ -360,6 +361,7 @@ CHANNELS = {c.key: c for c in [
             "quantitative cryptocurrency analyst focused on Bitcoin, Ethereum, "
             "BTC dominance, market cycles (bull/bear), risk, and macro."),
         current_view_file=os.path.join(DATA_DIR, "youtube_current_view.json"),
+        skip_title="ITC Conference",     # conference talks, mostly guests (user, 2026-12-17)
     ),
     Channel(
         key="jesse_olson",
@@ -716,6 +718,11 @@ def run_channel(channel, client, args):
     pending.acknowledge(seen - set(args.force or []))
     feed = discover(pending, lambda: fetch_feed(channel), [])
     feed = list({**pending.rows, **{v["video_id"]: v for v in feed}}.values())
+    if channel.skip_title and not args.force:
+        skipped = {v["video_id"] for v in feed
+                   if channel.skip_title.lower() in (v.get("title") or "").lower()}
+        pending.acknowledge(skipped)
+        feed = [v for v in feed if v["video_id"] not in skipped]
     if channel.recent_uploads is not None and not args.force:
         feed = sorted(feed, key=lambda v: v.get("published") or "", reverse=True)[:channel.recent_uploads]
         allowed = {v["video_id"] for v in feed}

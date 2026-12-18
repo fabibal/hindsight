@@ -3,7 +3,7 @@
 check_model_deprecations.py - monthly check for Gemini model shutdown dates.
 
 Fetches Google's official deprecations page (the plain-text markdown variant,
-`.md.txt` -- stable, tiny, no HTML parsing needed) and checks every Gemini
+`.md.txt`; its tables are HTML since 2026-12) and checks every Gemini
 model this pipeline actually calls RIGHT NOW (read live from monitor.py /
 youtube_monitor.py / twitter_digest.py's own MODEL constants -- never a
 separately hand-maintained list, so this can't drift out of sync with
@@ -48,10 +48,12 @@ def fetch_deprecations():
 
 
 def _table_rows(text):
-    """Cell lists of every table row: legacy pipe tables and the current
-    `{% table %}` blocks (one `* cell` bullet per cell, rows split by `---`,
+    """Cell lists of every table row: HTML `<tr>` tables (current), and the older
+    pipe tables and `{% table %}` blocks (one `* cell` bullet per cell, rows split by `---`,
     unbulleted lines continue the previous cell)."""
-    rows, cur, in_table = [], None, False
+    rows = [[" ".join(cell.split()) for cell in re.findall(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", row, re.S)]
+            for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", text, re.S)]
+    cur, in_table = None, False
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("|") and line.endswith("|"):

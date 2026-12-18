@@ -1,8 +1,7 @@
 """Read-only watcher for ONE public Hyperliquid address (stdlib only).
 
-Telegram message on position changes, a morning summary only if the positions
-changed since the last one (so silence is NOT a sign of life) and a "shadow"
-measurement of what following each new position would have returned.
+Telegram message on position and stop-loss / take-profit changes (so silence is
+NOT a sign of life) and a "shadow" measurement of what following each new position would have returned.
 It never trades and holds no key.
 
 The address lives only in the gitignored data/wallet_watch.json:
@@ -38,7 +37,6 @@ METRICS_PATH = os.path.expanduser("~/monitoring/textfile_collector/wallet_watch.
 
 SIZE_STEP = 0.25                  # alert on a size change of at least this share ...
 SIZE_COOLDOWN_MS = 3_600_000      # ... at most once per coin per hour
-SUMMARY_HOUR_UTC = 7              # summary check: first poll at or after this hour
 FEE_PCT = 0.05                    # follower's assumed fee per side, percent
 MAX_SEND_ATTEMPTS = 720           # one per poll: about a day at */2
 PAGE = 2000                       # userFillsByTime response cap
@@ -112,10 +110,6 @@ def _episode(size, opened_ms):
 
 def _spot(coin):
     return coin.startswith("@") or "/" in coin
-
-
-def _sizes(positions):
-    return {coin: pos["size"] for coin, pos in positions.items()}
 
 
 def track(positions, fills, address):
@@ -199,21 +193,6 @@ def shadow_update(shadow, events, positions, snap, mids, now_ms):
                            "his_entry": float(snap[coin]["entryPx"]) if coin in snap else event["px"]})
 
 
-def shadow_lines(shadow, mids):
-    closed = [r for r in shadow if r["exit"] is not None]
-    still_open = [r for r in shadow if r["exit"] is None]
-    total = sum(r["result_pct"] for r in closed)
-    wins = sum(r["result_pct"] > 0 for r in closed)
-    lines = [f"Árnyék követés (tőkeáttét nélkül, díjjal): {len(closed)} lezárt, {wins} nyerő, "
-             f"összesen {total:+.2f}%; nyitott: {len(still_open)}"]
-    for row in still_open:
-        mid = mids.get(row["coin"])
-        if mid is not None:
-            lines.append(f"  {row['coin']} {row['side']}: követő belépő {num(row['entry'])}, "
-                         f"most {follower_pct(row['side'], row['entry'], mid):+.2f}%")
-    return lines
-
-
 # --------------------------------------------------------------- messages
 def usd(value):
     return f"{value:,.0f}".replace(",", " ")
@@ -270,48 +249,27 @@ def render_event(event, snap, mids):
     return "\n".join(lines + [f"({when_text(event['time'])})"])
 
 
-def change_lines(before, positions, closed, mids):
-    """What differs from the last summary. before: coin -> signed size then."""
-    lines = [f"• {'LIKVIDÁLVA' if c['liquidated'] else 'ZÁRVA'}: {c['coin']} {c['side']}, "
-             f"realizált {c['realized']:+.2f} USD" for c in closed]
-    reopened = {c["coin"] for c in closed}
-    for coin, pos in sorted(positions.items()):
-        size, old = pos["size"], before.get(coin, 0.0)
-        if not old or coin in reopened or (old > 0) != (size > 0):
-            lines.append(f"• ÚJ: {coin} {_side(size)}")
-        elif abs(size - old) > EPS:
-            text = (f"• {coin} {_side(size)} {'bővítve' if abs(size) > abs(old) else 'csökkentve'} "
-                    f"({(abs(size) / abs(old) - 1) * 100:+.1f}%)")
-            price = mids.get(coin)
-            if price:
-                text += f": {usd(abs(old) * price)} -> {usd(abs(size) * price)} USD (mai áron)"
-            lines.append(text)
-    if closed:
-        lines.append(f"Zárások: {len(closed)}, realizált {sum(c['realized'] for c in closed):+.2f} USD "
-                     "(díj nélkül)")
-    return lines or ["• volt kötése, de a nyitott méretek ugyanazok"]
-
-
-def render_summary(label, state, snap, mids, portfolio, now_ms):
-    history = dict(portfolio)["allTime"]
-    lines = [f"WALLET · {label}: változás a pozíciókban ({when_text(now_ms)})", "",
-             "Az előző összefoglaló óta:",
-             *change_lines(state["summary_positions"], state["positions"], state["closed"], mids), "",
-             f"Számlaérték: {usd(float(history['accountValueHistory'][-1][1]))} USD | "
-             f"összes eredmény: {float(history['pnlHistory'][-1][1]):+.0f} USD",
-             f"Nyitott pozíciók: {len(snap)}"]
-    for coin, pos in sorted(snap.items(), key=lambda kv: -float(kv[1]["positionValue"])):
-        liq, mid = pos.get("liquidationPx"), mids.get(coin)
-        text = (f"• {coin} {_side(float(pos['szi']))}{_lev(pos)}: {usd(float(pos['positionValue']))} USD, "
-                f"belépő {num(pos['entryPx'])}, {float(pos['unrealizedPnl']):+.0f} USD")
-        if liq and mid:
-            text += f", likvidáció {num(liq)} ({(float(liq) / mid - 1) * 100:+.1f}%)"
-        lines.append(text)
-    lines += ["", f"Utolsó kötése: {when_text(state['last_fill_ms']) if state['last_fill_ms'] else '-'}"]
-    lines += shadow_lines(state["shadow"], mids)
-    lines += [f"Sikertelen lekérdezés az előző összefoglaló óta: {state['failures']}",
-              "Összefoglaló csak akkor jön, ha változtak a pozíciók."]
-    return "\n".join(lines)
+def level_changes(state, orders):
+    """A line per moved, added or removed stop-loss / take-profit price of an open
+    position, updating state["levels"]. Levels that leave with their position are
+    covered by the close alert; a state without any yet is taken as the baseline."""
+    before = state.get("levels")
+    after, lines = {}, []
+    for coin, pos in sorted(state["positions"].items()):
+        found = orders.get(coin, {})
+        now = {key: sorted(o["px"] for o in found.get(key, [])) for key in ("sl", "tp")}
+        if now["sl"] or now["tp"]:
+            after[coin] = now
+        if before is None:
+            continue
+        for key, name in (("sl", "stop loss"), ("tp", "take profit")):
+            old = before.get(coin, {}).get(key, [])
+            if old != now[key]:
+                was, new = (", ".join(num(px) for px in pxs) for pxs in (old, now[key]))
+                change = f"{was} -> {new}" if old and now[key] else f"új: {new}" if new else f"törölve (volt: {was})"
+                lines.append(f"{coin} {_side(pos['size']).upper()} {name}: {change}")
+    state["levels"] = after
+    return lines
 
 
 # -------------------------------------------------------------------- run
@@ -321,11 +279,11 @@ def poll(config, state, info, now_ms):
     address, label = config["address"], config.get("label") or "wallet"
     baseline = not state
     if baseline:
-        state.update(cursor=0, seen=[], positions={}, closed=[], shadow=[], outbox=[],
-                     summary_date=None, failures=0, last_fill_ms=0)
-    if "changed" not in state:       # new state, or one written before the summary needed a change
-        state.update(changed=False, closed=[], summary_positions=_sizes(state["positions"]))
+        state.update(cursor=0, seen=[], positions={}, shadow=[], outbox=[],
+                     last_fill_ms=0)
     seen = set(state["seen"])
+    # Orders BEFORE fills: a close that empties the orders is then in the fills too, not a "removed stop".
+    orders = trigger_orders(info, address, {"", "xyz"} | {dex_of(c) for c in state["positions"]})
     fills = fetch_fills(info, address, state["cursor"])
     new = [f for f in fills if f["tid"] not in seen]
     events = track(state["positions"], new, address)
@@ -333,43 +291,29 @@ def poll(config, state, info, now_ms):
         state["cursor"] = max(f["time"] for f in new)
         state["seen"] = [f["tid"] for f in fills if f["time"] == state["cursor"]]
         state["last_fill_ms"] = state["cursor"]
-    state["closed"] += [{k: e[k] for k in ("coin", "side", "time", "realized", "liquidated")}
-                        for e in events if e["kind"] == "close"]
     if baseline:
         for pos in state["positions"].values():
             pos["alert_size"] = abs(pos["size"])
-        state.update(closed=[], summary_positions=_sizes(state["positions"]))
         events = []
     else:
-        if any(not _spot(f["coin"]) for f in new):
-            state["changed"] = True
         opened = {e["coin"] for e in events if e["kind"] == "open"}
         for coin in opened & set(state["positions"]):
             state["positions"][coin].update(alert_size=abs(state["positions"][coin]["size"]),
                                             alert_ms=now_ms)
         events += size_events(state["positions"], now_ms, skip=opened)
 
-    now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
-    today = now.strftime("%Y-%m-%d")
-    summary_due = False
-    if now.hour >= SUMMARY_HOUR_UTC and state["summary_date"] != today:
-        state["summary_date"] = today           # one check a day, whether or not it sends
-        summary_due = state["changed"]
-    if not events and not summary_due:
+    levels = level_changes(state, orders)
+    if not events:
+        if levels:
+            state["outbox"].append({"text": "\n\n".join([f"WALLET · {label}", "\n".join(levels)]), "attempts": 0})
         return new
     dexes = {"", "xyz"} | {dex_of(e["coin"]) for e in events} | {dex_of(c) for c in state["positions"]}
     snap = snapshot(info, address, dexes)
     mids = mid_prices(info, dexes)
-    texts = []
-    if events:
-        shadow_update(state["shadow"], events, state["positions"], snap, mids, now_ms)
-        texts.append("\n\n".join([f"WALLET · {label}"] + [render_event(e, snap, mids) for e in events]))
-    if summary_due:
-        portfolio = info({"type": "portfolio", "user": address})
-        texts.append(render_summary(label, state, snap, mids, portfolio, now_ms))
-        state.update(failures=0, changed=False, closed=[],
-                     summary_positions=_sizes(state["positions"]))
-    state["outbox"] += [{"text": text, "attempts": 0} for text in texts]
+    shadow_update(state["shadow"], events, state["positions"], snap, mids, now_ms)
+    text = "\n\n".join([f"WALLET · {label}"] + [render_event(e, snap, mids) for e in events]
+                       + (["\n".join(levels)] if levels else []))
+    state["outbox"].append({"text": text, "attempts": 0})
     return new
 
 
@@ -414,6 +358,21 @@ def recent_trades(limit=SNAPSHOT_TRADES):
             for r in sorted(rows.values(), key=lambda r: -r["time"])[:limit]]
 
 
+def trigger_orders(info, address, dexes):
+    """coin -> the reduce-only stop-loss and take-profit orders resting on the exchange."""
+    found = {}
+    for dex in sorted(dexes):
+        for order in info({"type": "frontendOpenOrders", "user": address, "dex": dex}):
+            if not (order.get("isTrigger") and order.get("reduceOnly")):
+                continue
+            kind = order.get("orderType", "")
+            key = "sl" if kind.startswith("Stop") else "tp" if kind.startswith("Take Profit") else None
+            if key:                      # size 0 = the whole position
+                found.setdefault(order["coin"], {"sl": [], "tp": []})[key].append(
+                    {"px": float(order["triggerPx"]), "size": float(order["sz"])})
+    return found
+
+
 def write_snapshot(config, state, info, now_ms, *, force):
     """Open positions, account totals and recent trades for the dashboard. Never fails a poll."""
     try:
@@ -424,7 +383,9 @@ def write_snapshot(config, state, info, now_ms, *, force):
         dexes = {"", "xyz"} | {dex_of(c) for c in state["positions"]}
         snap, mids = snapshot(info, address, dexes), mid_prices(info, dexes)
         history = dict(info({"type": "portfolio", "user": address}))["allTime"]
+        orders = trigger_orders(info, address, dexes)
         positions = [{"coin": coin, "side": _side(float(p["szi"])),
+                      "size": abs(float(p["szi"])), **orders.get(coin, {"sl": [], "tp": []}),
                       "leverage": (p.get("leverage") or {}).get("value"),
                       "margin": (p.get("leverage") or {}).get("type"),
                       "value": float(p["positionValue"]), "entry": float(p["entryPx"]),
@@ -473,6 +434,7 @@ def run(*, dry_run=False, info=hl_info, send=None, now_ms=None):
     now_ms = now_ms or int(time.time() * 1000)
     with ledger_lock(STATE_PATH):
         state = load_ledger(STATE_PATH, {}, records=False)
+        levels = state.get("levels")
         try:
             if state and not dry_run and not os.path.exists(FILLS_PATH):
                 log_fills(fetch_fills(info, config["address"], 0))     # one-off backfill
@@ -480,10 +442,6 @@ def run(*, dry_run=False, info=hl_info, send=None, now_ms=None):
             if not dry_run:
                 log_fills(new)
         except (OSError, ValueError, KeyError) as exc:
-            saved = load_ledger(STATE_PATH, {}, records=False)   # drop the half-updated copy
-            if saved and not dry_run:
-                saved["failures"] += 1
-                write_json_atomic(STATE_PATH, saved)
             print(f"[wallet] poll failed {when_text(now_ms)}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         if dry_run:
@@ -513,7 +471,7 @@ def run(*, dry_run=False, info=hl_info, send=None, now_ms=None):
             return 0 if flush(state, send, save) else 1
         finally:
             write_metrics(state, now_ms)          # after sending: the outbox count is what is left
-            write_snapshot(config, state, info, now_ms, force=bool(new))
+            write_snapshot(config, state, info, now_ms, force=bool(new) or state["levels"] != levels)
 
 
 def report():

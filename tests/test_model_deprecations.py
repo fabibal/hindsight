@@ -1,3 +1,5 @@
+import datetime
+
 import pytest
 from scripts import check_model_deprecations as check
 
@@ -82,3 +84,19 @@ def test_cli_dry_run_network_failure_exits_nonzero(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(check.__file__, run_name='__main__')
     assert exc.value.code == 1
+
+
+def test_html_tables_with_empty_replacement_and_routing():
+    row = lambda *cells: "<tr>\n" + "".join(f"<td>\n\n{c}\n\n</td>\n" for c in cells) + "</tr>\n"
+    text = ("<table>\n<thead>\n<tr>\n<th>Model</th><th>Release date</th><th>Shutdown date</th>"
+            "<th>Recommended replacement</th>\n</tr>\n</thead>\n<tbody>\n"
+            "<tr>\n<th>\n\n`m-ok`\n\n</th>\n<th>May 1, 2026</th>\n<th>\n\nNo shutdown date announced\n\n</th>\n<th></th>\n</tr>\n"
+            + row("`m-old`", "May 1, 2025", "December 2, 2025", "`m-ok`")
+            + row("`m-routed`", "August 13, 2026", "N/A",
+                  "`m-ok` (`m-routed` is no longer available; the endpoint\nautomatically routes API requests to `m-ok`)")
+            + "</tbody>\n</table>\n")
+    assert check.parse_deprecations(text) == {
+        "m-ok": (None, None, False),
+        "m-old": (datetime.date(2025, 12, 2), "m-ok", False),
+        "m-routed": (None, "m-ok", True),
+    }

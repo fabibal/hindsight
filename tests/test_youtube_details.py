@@ -42,6 +42,21 @@ def test_makeitcount_only_processes_recent_uploads_and_drops_old_pending(tmp_pat
     assert [r['video_id'] for r in channel.select_current_view_window(rows)] == ['new', 'latest']
 
 
+def test_cowen_skips_conference_uploads(tmp_path, monkeypatch):
+    channel = replace(yt.CHANNELS['cowen'], summaries_file=str(tmp_path / 'summaries.json'),
+                      current_view_file=None)
+    feed = [dict(video_id=i, title=title, published='2026-12-17T12:00:00Z', url=i)
+            for i, title in (('talk', 'Macro - ITC Conference 2026'), ('own', 'Bitcoin: Dubious Speculation'))]
+    pending_path = channel.summaries_file + '.pending.json'
+    with open(pending_path, 'w') as f:
+        json.dump([feed[0]], f)
+    monkeypatch.setattr(yt, 'fetch_feed', lambda _: feed)
+    processed = []
+    monkeypatch.setattr(yt, 'process', lambda todo, *a: (processed.extend(v['video_id'] for v in todo) or todo, 0, 0))
+    yt.run_channel(channel, object(), SimpleNamespace(force=None, limit=None, dry_run=False))
+    assert processed == ['own'] and json.loads(open(pending_path).read()) == []
+
+
 def analysis():
     return dict(overall_sentiment='neutral', btc_outlook='', key_price_levels=[],
                 top_themes=['Makrogazdaság'], summary='Magyar összefoglaló.',
