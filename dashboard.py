@@ -449,11 +449,15 @@ app.index_string = """<!DOCTYPE html>
       /* "ÚJ" badge: set by assets/new_badges.js on anything newer than this
          browser's previous look at the same view */
       .is-new { position: relative; }
-      .is-new::before { content: "ÚJ"; position: absolute; top: -8px;
-                        right: 14px; z-index: 1; background: #58a6ff;
+      .is-new::before, tr.is-new > td:first-child::after {
+                        content: "ÚJ"; background: #58a6ff;
                         color: #0d1117; font-size: 0.6rem; font-weight: bold;
                         letter-spacing: 0.06em; padding: 1px 7px;
                         border-radius: 8px; }
+      .is-new::before { position: absolute; top: -8px; right: 14px; z-index: 1; }
+      /* a ::before on a <tr> becomes an extra cell and shifts the whole row */
+      tr.is-new::before { content: none; }
+      tr.is-new > td:first-child::after { margin-left: 8px; }
       /* Consensus chart marks. Classes, not inline styles: a chart is hundreds
          of repeated nodes and Dash ships every node's inline style. Hover
          lifts the mark; the column / 18px ring is the hit target. */
