@@ -195,8 +195,9 @@ def backfill(limit=None, dry_run=False):
     from google import genai
     from google.genai import errors as genai_errors, types as genai_types
     import twitter_digest as td
+    from flex_client import FlexClient
     monitor.load_env(monitor.ENV_FILE)
-    client = genai.Client()
+    client = FlexClient(genai.Client(), td.FLEX_WAIT_S)
     tally = monitor.GeminiTally()
     in_total = out_total = done = 0
     with ledger_lock(LEDGER_PATH):
@@ -220,6 +221,7 @@ def backfill(limit=None, dry_run=False):
                 write_json_atomic(LEDGER_PATH, ledger)
             print(f"  [{n}/{len(todo)}] {r['tweet_id']} {len(res[0])} level(s)", flush=True)
         cost = (in_total * monitor.GEMINI_INPUT_PER_1M + out_total * monitor.GEMINI_OUTPUT_PER_1M) / 1e6
+        cost += client.standard_surcharge(monitor.GEMINI_INPUT_PER_1M, monitor.GEMINI_OUTPUT_PER_1M)
         print(f"done {done}; tokens in={in_total} out={out_total} (${cost:.4f})")
         if dry_run:
             print("[dry-run] not writing")

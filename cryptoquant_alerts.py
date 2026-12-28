@@ -23,6 +23,7 @@ from google.genai import types as genai_types
 import cost_log
 import monitor
 import telegram_notifications as tg
+from flex_client import FlexClient
 from llm_support import parse_response, token_usage
 from storage import ledger_lock, load_ledger, write_json_atomic
 
@@ -36,6 +37,7 @@ MODEL = monitor.VISION_MODEL          # shares monitor's price constants
 FETCH_LIMIT = 10                      # about two months of reports
 ATTEMPTS = 3                          # retries of a mangled Hungarian answer
 SEEN_CAP = 200
+FLEX_WAIT_S = 15 * 60                 # total time a run may queue for the half-price Flex tier
 DIRECTIONS = ("bullish", "bearish")
 LABELS = {"bullish": "EMELKEDŐ", "bearish": "CSÖKKENŐ", "neutral": "SEMLEGES",
           "no_call": "nincs BTC irány"}
@@ -216,7 +218,7 @@ def run(*, dry_run=False):
             return 0
 
         from google import genai
-        client = genai.Client()
+        client = FlexClient(genai.Client(), FLEX_WAIT_S)
         tokens = [0, 0]
 
         def analyze_one(report):
@@ -247,8 +249,11 @@ def run(*, dry_run=False):
             if tokens[0] or tokens[1]:
                 usd = (tokens[0] * monitor.GEMINI_INPUT_PER_1M
                        + tokens[1] * monitor.GEMINI_OUTPUT_PER_1M) / 1e6
+                usd += client.standard_surcharge(monitor.GEMINI_INPUT_PER_1M,
+                                                 monitor.GEMINI_OUTPUT_PER_1M)
                 cost_log.append_run("cryptoquant_alerts", usd,
-                                    input_tok=tokens[0], output_tok=tokens[1])
+                                    input_tok=tokens[0], output_tok=tokens[1],
+                                    **client.tier_counts())
     return 1 if failures else 0
 
 

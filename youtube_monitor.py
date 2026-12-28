@@ -95,6 +95,7 @@ from storage import write_json_atomic
 # outage reporting) so this stays DRY and consistent with the rest of the pipeline.
 from ingestion_queue import PendingInputs, discover, report_discovery_errors
 from storage import load_ledger, single_writer
+from flex_client import FlexClient
 from llm_support import parse_response, token_usage
 from digest_state import refresh_current_view, BTC_LEVELS_SCHEMA, btc_levels_prompt
 from monitor import (load_env, ENV_FILE,
@@ -145,8 +146,12 @@ WATCH_URL = "https://www.youtube.com/watch?v={vid}"
 # Same price until 2026-12-31; 1.50 / 7.50 per 1M from 2027-01-01.
 MODEL = "gemini-3.8-flash"
 INPUT_PER_1M = 0.75                  # $ / 1M input tokens (gemini-3.8-flash,
-                                     # introductory pricing through 2026-12-31)
+                                     # Flex tier, see below)
 OUTPUT_PER_1M = 3.75                 # $ / 1M output tokens, incl. thinking tokens
+# 2026-12-28: calls go to the Flex tier first (flex_client). The two constants above
+# ARE the Flex price from 2027-01-01 (standard = double, added by standard_surcharge),
+# so they stay as they are on New Year.
+FLEX_WAIT_S = 60 * 60                # total time one run may spend queueing for Flex
 
 # --- LLM analysis -----------------------------------------------------------
 # The system prompt is shared across channels EXCEPT for a persona prefix
@@ -813,7 +818,7 @@ def main():
         sys.exit(1)
 
     channels = [CHANNELS[args.channel]] if args.channel else list(CHANNELS.values())
-    client = genai.Client()
+    client = FlexClient(genai.Client(), FLEX_WAIT_S)
     failed = []
     for channel in channels:
         try:
@@ -832,7 +837,8 @@ def main():
             failed.append(channel.key)
     # A run that found nothing new spends nothing (RSS is free): no row then.
     if not args.dry_run and RUN_COST.llm_usd:
-        cost_log.append_run("youtube_monitor", RUN_COST.llm_usd)
+        RUN_COST.llm_usd += client.standard_surcharge(INPUT_PER_1M, OUTPUT_PER_1M)
+        cost_log.append_run("youtube_monitor", RUN_COST.llm_usd, **client.tier_counts())
     # A wholesale Gemini failure never raises (each call site swallows its own
     # APIError), so without this the run exits 0 having written nothing and the
     # dashboard keeps serving the previous cards. Mirrors twitter_digest.main().

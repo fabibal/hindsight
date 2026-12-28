@@ -98,6 +98,7 @@ from storage import write_json_atomic
 import monitor
 from ingestion_queue import PendingInputs, discover, report_discovery_errors
 from storage import load_ledger, single_writer
+from flex_client import FlexClient
 from llm_support import parse_response, token_usage
 from digest_state import refresh_current_view, BTC_LEVELS_SCHEMA, btc_levels_prompt
 from monitor import (load_env, ENV_FILE,
@@ -679,6 +680,9 @@ def fetch_posts(feed, seen_ids, max_pages=None):
 # this -- an older leftover (a post that keeps failing) waits for the daily run
 # instead of being re-billed on every poll. Keep it >= 2x the cron interval.
 POLL_MAX_AGE_H = 7.0
+# Total time one run may spend queueing for the half-price Flex tier (flex_client).
+FLEX_WAIT_S = 60 * 60
+POLL_FLEX_WAIT_S = 15 * 60
 _TWITTER_EPOCH_MS = 1288834974657
 
 
@@ -1316,7 +1320,8 @@ def main():
         sys.exit(1)
 
     feeds = [FEEDS[args.feed]] if args.feed else list(FEEDS.values())
-    gemini_client = genai.Client()
+    # A poll feeds the Telegram alerts, so it may wait far less for Flex capacity.
+    gemini_client = FlexClient(genai.Client(), POLL_FLEX_WAIT_S if args.poll else FLEX_WAIT_S)
     failed = []
     for feed in feeds:
         try:
@@ -1334,7 +1339,9 @@ def main():
             traceback.print_exc()
             failed.append(feed.key)
     if not args.dry_run:
-        cost_log.append_run("twitter_digest", RUN_COST.llm_usd, RUN_COST.getxapi_usd)
+        RUN_COST.llm_usd += gemini_client.standard_surcharge(GEMINI_INPUT_PER_1M, GEMINI_OUTPUT_PER_1M)
+        cost_log.append_run("twitter_digest", RUN_COST.llm_usd, RUN_COST.getxapi_usd,
+                            **gemini_client.tier_counts())
     # A wholesale Gemini failure never raises (each call site swallows its own
     # APIError), so without this the run exits 0 having written nothing and the
     # dashboard just keeps serving yesterday's cards. --dry-run is exempt: it is
