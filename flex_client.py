@@ -1,10 +1,11 @@
 """Gemini Flex tier (half price, best-effort capacity) with a standard-price fallback.
 
 FlexClient stands in for genai.Client at the digests' call sites: every
-`models.generate_content` is tried on Flex first; an API error or a timeout
-repeats the same request once on the standard tier, so no post or video is lost
-to missing Flex capacity. Flex calls queue for minutes, so a run may spend at
-most `wait_budget_s` on them in total; after that it uses the standard tier.
+`models.generate_content` is tried on Flex first (a 503 twice more after a short
+pause); any other API error or a timeout repeats the same request once on the
+standard tier, so no post or video is lost to missing Flex capacity. Flex calls
+queue for minutes, so a run may spend at most `wait_budget_s` on them in total,
+pauses included; after that it uses the standard tier.
 """
 
 import sys
@@ -20,6 +21,8 @@ from llm_support import token_usage
 # the 15 minutes Google documents, so a longer wait only delays the fallback.
 FLEX_TIMEOUT_S = 240
 MIN_TIMEOUT_S = 30         # less budget than this left: do not bother queueing
+# 37 of the first 52 failed Flex calls were 503s, which are not billed.
+RETRY_503_DELAYS_S = (10, 30)
 
 
 class FlexClient:
@@ -46,20 +49,31 @@ class FlexClient:
         return resp
 
     def _try_flex(self, model, contents, config):
-        timeout_s = min(FLEX_TIMEOUT_S, self._budget_s)
-        if timeout_s < MIN_TIMEOUT_S:
-            return None
-        flex = config.model_copy(update={
-            "service_tier": genai_types.ServiceTier.FLEX,
-            "http_options": genai_types.HttpOptions(timeout=int(timeout_s * 1000))})
-        start = time.monotonic()
-        try:
-            return self._client.models.generate_content(model=model, contents=contents, config=flex)
-        except (genai_errors.APIError, httpx.TimeoutException) as e:
-            print(f"  [flex -> standard] {type(e).__name__} {getattr(e, 'code', '')}", file=sys.stderr)
-            return None
-        finally:
-            self._budget_s -= time.monotonic() - start
+        error = None
+        for retry, delay_s in enumerate((0, *RETRY_503_DELAYS_S)):
+            timeout_s = min(FLEX_TIMEOUT_S, self._budget_s - delay_s)
+            if timeout_s < MIN_TIMEOUT_S:
+                break
+            flex = config.model_copy(update={
+                "service_tier": genai_types.ServiceTier.FLEX,
+                "http_options": genai_types.HttpOptions(timeout=int(timeout_s * 1000))})
+            start = time.monotonic()
+            try:
+                if delay_s:
+                    time.sleep(delay_s)
+                resp = self._client.models.generate_content(model=model, contents=contents, config=flex)
+                if retry:
+                    print(f"  [flex ok] on retry {retry}", file=sys.stderr)
+                return resp
+            except (genai_errors.APIError, httpx.TimeoutException) as e:
+                error = f"{type(e).__name__} {getattr(e, 'code', '')}"
+                if getattr(e, "code", None) != 503:
+                    break
+            finally:
+                self._budget_s -= time.monotonic() - start
+        if error:
+            print(f"  [flex -> standard] {error}", file=sys.stderr)
+        return None
 
     def standard_surcharge(self, input_per_1m, output_per_1m):
         """The *_PER_1M constants are Flex prices; standard costs exactly double,
