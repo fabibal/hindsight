@@ -1,4 +1,5 @@
 """Chapter integrity, optional frame failures and serving only generated images."""
+import io
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -190,3 +191,13 @@ def test_makeitcount_callback_renders_chapters_and_frames(monkeypatch):
     text = json.dumps(content, ensure_ascii=False)
     assert 'YouTube-fejezetek' in text and 'Piaci helyzet' in text
     assert '&t=15s' in text and '/video-frames/vVzpvE2Wr3Q_20.jpg' in text
+
+
+def test_cowen_shorts_are_dropped_from_the_feed(monkeypatch):
+    entry = ('<entry><yt:videoId>{0}</yt:videoId><title>{0}</title><published>2026-12-29T00:00:00+00:00</published>'
+             '<link rel="alternate" href="https://www.youtube.com/{1}{0}"/></entry>')
+    rss = ('<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">'
+           + entry.format('clip', 'shorts/') + entry.format('full', 'watch?v=') + '</feed>').encode()
+    monkeypatch.setattr(yt.urllib.request, 'urlopen', lambda *a, **k: io.BytesIO(rss))
+    assert [v['video_id'] for v in yt.fetch_feed(yt.CHANNELS['cowen'])] == ['full']
+    assert [v['video_id'] for v in yt.fetch_feed(yt.CHANNELS['makeitcount'])] == ['clip', 'full']

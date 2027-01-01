@@ -95,7 +95,7 @@ from storage import write_json_atomic
 # outage reporting) so this stays DRY and consistent with the rest of the pipeline.
 from ingestion_queue import PendingInputs, discover, report_discovery_errors
 from storage import load_ledger, single_writer
-from flex_client import FlexClient
+from batch_client import BatchClient
 from llm_support import parse_response, token_usage
 from digest_state import refresh_current_view, BTC_LEVELS_SCHEMA, btc_levels_prompt
 from monitor import (load_env, ENV_FILE,
@@ -146,12 +146,12 @@ WATCH_URL = "https://www.youtube.com/watch?v={vid}"
 # Same price until 2026-12-31; 1.50 / 7.50 per 1M from 2027-01-01.
 MODEL = "gemini-3.8-flash"
 INPUT_PER_1M = 0.75                  # $ / 1M input tokens (gemini-3.8-flash,
-                                     # Flex tier, see below)
+                                     # Batch API, see below)
 OUTPUT_PER_1M = 3.75                 # $ / 1M output tokens, incl. thinking tokens
-# 2026-12-28: calls go to the Flex tier first (flex_client). The two constants above
-# ARE the Flex price from 2027-01-01 (standard = double, added by standard_surcharge),
+# 2026-12-31: calls go to the Batch API first (batch_client). The two constants above
+# ARE the Batch price from 2027-01-01 (standard = double, added by standard_surcharge),
 # so they stay as they are on New Year.
-FLEX_WAIT_S = 60 * 60                # total time one run may spend queueing for Flex
+BATCH_WAIT_S = 2 * 60 * 60           # a run may wait this long for batch jobs
 
 # --- LLM analysis -----------------------------------------------------------
 # The system prompt is shared across channels EXCEPT for a persona prefix
@@ -331,6 +331,7 @@ class Channel:
     detailed_summary: bool = False
     recent_uploads: int = None     # restrict automatic discovery and current view
     skip_title: str = None         # never analyze uploads whose title contains this
+    skip_shorts: bool = False      # never analyze YouTube Shorts (the RSS links them as /shorts/)
 
     @property
     def rss_url(self):
@@ -367,6 +368,7 @@ CHANNELS = {c.key: c for c in [
             "BTC dominance, market cycles (bull/bear), risk, and macro."),
         current_view_file=os.path.join(DATA_DIR, "youtube_current_view.json"),
         skip_title="ITC Conference",     # conference talks, mostly guests (user, 2026-12-17)
+        skip_shorts=True,                # quote clips of his own videos + promo codes (user, 2026-12-31)
     ),
     Channel(
         key="jesse_olson",
@@ -438,6 +440,9 @@ def fetch_feed(channel):
     for e in root.findall("a:entry", _NS):
         vid = e.findtext("yt:videoId", namespaces=_NS)
         if not vid:
+            continue
+        link = e.find("a:link", _NS)
+        if channel.skip_shorts and link is not None and "/shorts/" in link.get("href", ""):
             continue
         videos.append({
             "video_id": vid,
@@ -818,7 +823,7 @@ def main():
         sys.exit(1)
 
     channels = [CHANNELS[args.channel]] if args.channel else list(CHANNELS.values())
-    client = FlexClient(genai.Client(), FLEX_WAIT_S)
+    client = BatchClient(genai.Client(), BATCH_WAIT_S)
     failed = []
     for channel in channels:
         try:

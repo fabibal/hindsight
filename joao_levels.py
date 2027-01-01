@@ -195,9 +195,9 @@ def backfill(limit=None, dry_run=False):
     from google import genai
     from google.genai import errors as genai_errors, types as genai_types
     import twitter_digest as td
-    from flex_client import FlexClient
+    from batch_client import BatchClient
     monitor.load_env(monitor.ENV_FILE)
-    client = FlexClient(genai.Client(), td.FLEX_WAIT_S)
+    client = BatchClient(genai.Client(), td.BATCH_WAIT_S)
     tally = monitor.GeminiTally()
     in_total = out_total = done = 0
     with ledger_lock(LEDGER_PATH):

@@ -23,7 +23,7 @@ from google.genai import types as genai_types
 import cost_log
 import monitor
 import telegram_notifications as tg
-from flex_client import FlexClient
+from batch_client import BatchClient
 from llm_support import parse_response, token_usage
 from storage import ledger_lock, load_ledger, write_json_atomic
 
@@ -37,7 +37,7 @@ MODEL = monitor.VISION_MODEL          # shares monitor's price constants
 FETCH_LIMIT = 10                      # about two months of reports
 ATTEMPTS = 3                          # retries of a mangled Hungarian answer
 SEEN_CAP = 200
-FLEX_WAIT_S = 15 * 60                 # total time a run may queue for the half-price Flex tier
+BATCH_WAIT_S = 15 * 60                # a run may wait this long for half-price batch jobs
 DIRECTIONS = ("bullish", "bearish")
 LABELS = {"bullish": "EMELKEDŐ", "bearish": "CSÖKKENŐ", "neutral": "SEMLEGES",
           "no_call": "nincs BTC irány"}
@@ -218,7 +218,7 @@ def run(*, dry_run=False):
             return 0
 
         from google import genai
-        client = FlexClient(genai.Client(), FLEX_WAIT_S)
+        client = BatchClient(genai.Client(), BATCH_WAIT_S)
         tokens = [0, 0]
 
         def analyze_one(report):

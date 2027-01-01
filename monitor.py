@@ -88,8 +88,8 @@ GEMINI_THINKING = genai_types.ThinkingConfig(thinking_budget=0)     # off
 GEMINI_DEEP_THINKING = genai_types.ThinkingConfig(thinking_budget=-1)   # dynamic
 
 
-# Flex-tier prices from 2027-01-01 (flex_client tries Flex first; standard = double,
-# added by FlexClient.standard_surcharge). Until 2026-12-31 Flex is half of these.
+# Batch API prices from 2027-01-01 (batch_client tries a batch job first; standard = double,
+# added by BatchClient.standard_surcharge). Until 2026-12-31 Batch is half of these.
 GEMINI_INPUT_PER_1M = 0.75           # $ / 1M input tokens (gemini-3.8-flash)
 
 

@@ -81,6 +81,7 @@ import time
 import traceback
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -98,7 +99,7 @@ from storage import write_json_atomic
 import monitor
 from ingestion_queue import PendingInputs, discover, report_discovery_errors
 from storage import load_ledger, single_writer
-from flex_client import FlexClient
+from batch_client import BatchClient
 from llm_support import parse_response, token_usage
 from digest_state import refresh_current_view, BTC_LEVELS_SCHEMA, btc_levels_prompt
 from monitor import (load_env, ENV_FILE,
@@ -680,9 +681,10 @@ def fetch_posts(feed, seen_ids, max_pages=None):
 # this -- an older leftover (a post that keeps failing) waits for the daily run
 # instead of being re-billed on every poll. Keep it >= 2x the cron interval.
 POLL_MAX_AGE_H = 7.0
-# Total time one run may spend queueing for the half-price Flex tier (flex_client).
-FLEX_WAIT_S = 60 * 60
-POLL_FLEX_WAIT_S = 15 * 60
+# A run may wait this long for half-price batch jobs (batch_client).
+BATCH_WAIT_S = 2 * 60 * 60
+POLL_BATCH_WAIT_S = 15 * 60
+PARALLEL_POSTS = 8         # a batch job takes minutes, so a feed's posts wait side by side
 _TWITTER_EPOCH_MS = 1288834974657
 
 
@@ -953,120 +955,128 @@ LEVEL_RECHECKS = 2        # re-reads of a post's levels when an image alert even
 
 
 # --- main -----------------------------------------------------------------
-def process(candidates, gemini_client, feed, allow_vision=True):
-    """Analyze each candidate tweet; return (records, in_tok, out_tok)."""
-    records, total_in, total_out = [], 0, 0
-    for tw in candidates:
-        n = _normalize_getxapi(tw)               # id, text, created_at(iso), media
-        tid = n["id"]
-        # User feed: author == feed.account. Search feed: the actual poster, which
-        # varies per tweet -- thread it into the prompt, url, and record.
-        author = n.get("author") or feed.account
-        date = (n.get("created_at") or "")[:10]
-        text = n.get("text", "")
-        print(f"- {tid}  {('@' + author + ' ') if feed.is_search else ''}"
-              f"{text[:70].replace(chr(10), ' ')}")
+def _process_one(tw, gemini_client, feed, allow_vision):
+    """Analyze one candidate tweet; return (record or None, in_tok, out_tok)."""
+    total_in = total_out = 0
+    n = _normalize_getxapi(tw)               # id, text, created_at(iso), media
+    tid = n["id"]
+    # User feed: author == feed.account. Search feed: the actual poster, which
+    # varies per tweet -- thread it into the prompt, url, and record.
+    author = n.get("author") or feed.account
+    date = (n.get("created_at") or "")[:10]
+    text = n.get("text", "")
+    print(f"- {tid}  {('@' + author + ' ') if feed.is_search else ''}"
+          f"{text[:70].replace(chr(10), ' ')}")
 
-        analysis, in_t, out_t = analyze_text(gemini_client, feed, date, text, author)
-        total_in += in_t
-        total_out += out_t
-        if not analysis:
-            print("    text analysis failed; skipping", file=sys.stderr)
-            continue
+    analysis, in_t, out_t = analyze_text(gemini_client, feed, date, text, author)
+    total_in += in_t
+    total_out += out_t
+    if not analysis:
+        print(f"    {tid} text analysis failed; skipping", file=sys.stderr)
+        return None, total_in, total_out
 
-        media = n.get("media") or []           # photo URLs (charts) on this post
-        # Levels first: they also cross-check the image-sourced position events below.
-        lv = None
-        if feed.level_extraction:
-            # Same retry-next-run contract as the trade events below.
-            lv = joao_levels.extract_levels(
+    media = n.get("media") or []           # photo URLs (charts) on this post
+    # Levels first: they also cross-check the image-sourced position events below.
+    lv = None
+    if feed.level_extraction:
+        # Same retry-next-run contract as the trade events below.
+        lv = joao_levels.extract_levels(
+            gemini_client, text, date, media if allow_vision else [], model=MODEL,
+            thinking=GEMINI_THINKING, tally=LLM_TALLY, types=genai_types,
+            errors=genai_errors)
+        if lv is None:
+            print(f"    {tid} level extraction failed; skipping", file=sys.stderr)
+            return None, total_in, total_out
+        total_in += lv[2]
+        total_out += lv[3]
+
+    trade = None
+    if feed.trade_alerts:
+        # A failed classification skips the post (it stays unseen and is
+        # retried next run) -- an alert must never be lost to a one-off API error.
+        trade = trade_alerts.extract_events(
+            gemini_client, text, date, model=MODEL, thinking=GEMINI_THINKING,
+            tally=LLM_TALLY, types=genai_types, errors=genai_errors,
+            media_urls=media if allow_vision else [])
+        if trade is None:
+            print(f"    {tid} trade-event classification failed; skipping", file=sys.stderr)
+            return None, total_in, total_out
+        total_in += trade[2]
+        total_out += trade[3]
+        # Image (position-card) events need the independent level read to agree.
+        accepted, rejected = trade_alerts.reconcile_image_events(
+            trade[0], lv[0] if lv else [])
+        # The level read misreads a printed number now and then (EU-format
+        # "1.658,85" -> 1.65885, ~1 in 3 on one card): re-read it, up to twice,
+        # while a card event is rejected for disagreeing. Only agreement counts.
+        for _ in range(LEVEL_RECHECKS):
+            if not (lv and any(e.get("rejected_reason") == "no_matching_level_read"
+                               for e in rejected)):
+                break
+            again = joao_levels.extract_levels(
                 gemini_client, text, date, media if allow_vision else [], model=MODEL,
                 thinking=GEMINI_THINKING, tally=LLM_TALLY, types=genai_types,
                 errors=genai_errors)
-            if lv is None:
-                print("    level extraction failed; skipping", file=sys.stderr)
-                continue
-            total_in += lv[2]
-            total_out += lv[3]
-
-        trade = None
-        if feed.trade_alerts:
-            # A failed classification skips the post (it stays unseen and is
-            # retried next run) -- an alert must never be lost to a one-off API error.
-            trade = trade_alerts.extract_events(
-                gemini_client, text, date, model=MODEL, thinking=GEMINI_THINKING,
-                tally=LLM_TALLY, types=genai_types, errors=genai_errors,
-                media_urls=media if allow_vision else [])
-            if trade is None:
-                print("    trade-event classification failed; skipping", file=sys.stderr)
-                continue
-            total_in += trade[2]
-            total_out += trade[3]
-            # Image (position-card) events need the independent level read to agree.
+            if again is None:
+                break
+            total_in += again[2]
+            total_out += again[3]
+            lv = again
             accepted, rejected = trade_alerts.reconcile_image_events(
-                trade[0], lv[0] if lv else [])
-            # The level read misreads a printed number now and then (EU-format
-            # "1.658,85" -> 1.65885, ~1 in 3 on one card): re-read it, up to twice,
-            # while a card event is rejected for disagreeing. Only agreement counts.
-            for _ in range(LEVEL_RECHECKS):
-                if not (lv and any(e.get("rejected_reason") == "no_matching_level_read"
-                                   for e in rejected)):
-                    break
-                again = joao_levels.extract_levels(
-                    gemini_client, text, date, media if allow_vision else [], model=MODEL,
-                    thinking=GEMINI_THINKING, tally=LLM_TALLY, types=genai_types,
-                    errors=genai_errors)
-                if again is None:
-                    break
-                total_in += again[2]
-                total_out += again[3]
-                lv = again
-                accepted, rejected = trade_alerts.reconcile_image_events(
-                    trade[0], lv[0])
-            trade = (accepted, trade[1] + rejected, trade[2], trade[3])
-            if rejected:
-                print(f"    [trade events] {len(rejected)} event(s) rejected "
-                      "(unverified / duplicate)", file=sys.stderr)
+                trade[0], lv[0])
+        trade = (accepted, trade[1] + rejected, trade[2], trade[3])
+        if rejected:
+            print(f"    [trade events] {len(rejected)} event(s) rejected "
+                  "(unverified / duplicate)", file=sys.stderr)
 
-        rec = {
-            "tweet_id": tid,
-            "created_at": n.get("created_at"),
-            "url": tw.get("url") or f"https://x.com/{author}/status/{tid}",
-            "text": text,
-            "lang": tw.get("lang"),
-            "analyzed_at": datetime.now(timezone.utc).isoformat(),
-            "media": media,                    # persisted so the dashboard can
-                                               # show the chart image(s) inline
-            "has_chart": False,
-            "chart_trend": None,
-            "chart_summary": None,
-            **analysis,
-        }
-        if trade is not None:
-            rec["trade_events"] = trade[0]
-            if trade[1]:
-                rec["trade_events_rejected"] = trade[1]
-        if lv is not None:
-            rec["levels"] = lv[0]
-            if lv[1]:
-                rec["levels_rejected"] = lv[1]
-        if feed.is_search:                     # who posted it + dedup fingerprint
-            rec["author"] = author             # (the ledger's cross-run seen_sigs)
-            rec["text_sig"] = _content_sig(text)
+    rec = {
+        "tweet_id": tid,
+        "created_at": n.get("created_at"),
+        "url": tw.get("url") or f"https://x.com/{author}/status/{tid}",
+        "text": text,
+        "lang": tw.get("lang"),
+        "analyzed_at": datetime.now(timezone.utc).isoformat(),
+        "media": media,                    # persisted so the dashboard can
+                                           # show the chart image(s) inline
+        "has_chart": False,
+        "chart_trend": None,
+        "chart_summary": None,
+        **analysis,
+    }
+    if trade is not None:
+        rec["trade_events"] = trade[0]
+        if trade[1]:
+            rec["trade_events_rejected"] = trade[1]
+    if lv is not None:
+        rec["levels"] = lv[0]
+        if lv[1]:
+            rec["levels_rejected"] = lv[1]
+    if feed.is_search:                     # who posted it + dedup fingerprint
+        rec["author"] = author             # (the ledger's cross-run seen_sigs)
+        rec["text_sig"] = _content_sig(text)
 
-        if media and allow_vision:
-            chart, ci, co = analyze_chart(gemini_client, feed, media, date, text, author)
-            total_in += ci
-            total_out += co
-            if chart:
-                rec["has_chart"] = True
-                rec["chart_trend"] = chart.get("chart_trend")
-                rec["chart_summary"] = chart.get("chart_summary")
+    if media and allow_vision:
+        chart, ci, co = analyze_chart(gemini_client, feed, media, date, text, author)
+        total_in += ci
+        total_out += co
+        if chart:
+            rec["has_chart"] = True
+            rec["chart_trend"] = chart.get("chart_trend")
+            rec["chart_summary"] = chart.get("chart_summary")
 
-        records.append(rec)
-        tag = "  +chart" if rec["has_chart"] else ""
-        print(f"    -> {rec['overall_sentiment']}{tag}")
-    return records, total_in, total_out
+    tag = "  +chart" if rec["has_chart"] else ""
+    print(f"    {tid} -> {rec['overall_sentiment']}{tag}")
+    return rec, total_in, total_out
+
+
+def process(candidates, gemini_client, feed, allow_vision=True):
+    """Analyze the candidate tweets side by side; return (records, in_tok, out_tok)
+    with the records in candidate order."""
+    with ThreadPoolExecutor(PARALLEL_POSTS) as pool:
+        done = list(pool.map(lambda tw: _process_one(tw, gemini_client, feed, allow_vision),
+                             candidates))
+    return ([rec for rec, _, _ in done if rec is not None],
+            sum(i for _, i, _ in done), sum(o for _, _, o in done))
 
 
 def _select_current_view_window(summaries):
@@ -1320,8 +1330,8 @@ def main():
         sys.exit(1)
 
     feeds = [FEEDS[args.feed]] if args.feed else list(FEEDS.values())
-    # A poll feeds the Telegram alerts, so it may wait far less for Flex capacity.
-    gemini_client = FlexClient(genai.Client(), POLL_FLEX_WAIT_S if args.poll else FLEX_WAIT_S)
+    # A poll feeds the Telegram alerts, so it may wait far less for batch jobs.
+    gemini_client = BatchClient(genai.Client(), POLL_BATCH_WAIT_S if args.poll else BATCH_WAIT_S)
     failed = []
     for feed in feeds:
         try:
